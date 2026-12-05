@@ -1,0 +1,305 @@
+package mihomo
+
+import (
+	"strings"
+	"testing"
+
+	"gopkg.in/yaml.v3"
+
+	"parallel/internal/config"
+)
+
+func TestGenerateConfigBootstrapEmpty(t *testing.T) {
+	state := config.AppState{
+		Settings: config.DefaultSettings(),
+		Metrics:  map[string]*config.NodeMetric{},
+	}
+	out, pool, err := GenerateConfig(state, 7890, "127.0.0.1:9091", "secret", 17891)
+	if err != nil {
+		t.Fatalf("GenerateConfig bootstrap failed: %v", err)
+	}
+	if len(pool.VideoPool) != 0 || len(pool.GeneralPool) != 0 {
+		t.Fatalf("expected empty pools on bootstrap, got %+v", pool)
+	}
+	if !strings.Contains(string(out), "mixed-port: 7890") {
+		t.Errorf("missing mixed-port in generated config")
+	}
+	if !strings.Contains(string(out), "MATCH,DIRECT") {
+		t.Errorf("expected MATCH,DIRECT fallback rule on bootstrap")
+	}
+}
+
+func TestGenerateConfigParallelPoolsAndAuth(t *testing.T) {
+	settings := config.DefaultSettings()
+	settings.PreferredRegion = "HK"
+	settings.VideoPoolSize = 2
+	settings.GeneralPoolSize = 3
+	settings.ProxyUser = "alice"
+	settings.ProxyPass = "s3cretPass"
+
+	state := config.AppState{
+		Settings: settings,
+		RawProxies: []map[string]any{
+			{"name": "HK-Fast", "type": "vmess", "server": "hk1.example.com", "port": 443},
+			{"name": "HK-Second", "type": "vmess", "server": "hk2.example.com", "port": 443},
+			{"name": "JP-Unlock", "type": "trojan", "server": "jp1.example.com", "port": 443},
+			{"name": "HK-Disabled", "type": "vmess", "server": "hk3.example.com", "port": 443},
+		},
+		Metrics: map[string]*config.NodeMetric{
+			"HK-Fast":     {Name: "HK-Fast", Region: "HK", LatencyMs: 35, SpeedMbps: 120},
+			"HK-Second":   {Name: "HK-Second", Region: "HK", LatencyMs: 45, SpeedMbps: 80},
+			"JP-Unlock":   {Name: "JP-Unlock", Region: "JP", LatencyMs: 65, SpeedMbps: 95, UnlockNetflix: true},
+			"HK-Disabled": {Name: "HK-Disabled", Region: "HK", LatencyMs: 20, Disabled: true},
+		},
+	}
+
+	out, pool, err := GenerateConfig(state, 7890, "127.0.0.1:9091", "ctrl-sec", 17891)
+	if err != nil {
+		t.Fatalf("GenerateConfig failed: %v", err)
+	}
+
+	if len(pool.VideoPool) != 2 || pool.VideoPool[0] != "HK-Fast" || pool.VideoPool[1] != "HK-Second" {
+		t.Fatalf("unexpected VideoPool: %+v", pool.VideoPool)
+	}
+	if len(pool.StreamingPool) != 1 || pool.StreamingPool[0] != "JP-Unlock" {
+		t.Fatalf("unexpected StreamingPool: %+v", pool.StreamingPool)
+	}
+	if len(pool.GeneralPool) != 3 {
+		t.Fatalf("expected 3 nodes in GeneralPool, got %+v", pool.GeneralPool)
+	}
+
+	var parsed struct {
+		MixedPort      int              `yaml:"mixed-port"`
+		AllowLAN       bool             `yaml:"allow-lan"`
+		Authentication []string         `yaml:"authentication"`
+		ProxyGroups    []map[string]any `yaml:"proxy-groups"`
+		Rules          []string         `yaml:"rules"`
+	}
+	if err := yaml.Unmarshal(out, &parsed); err != nil {
+		t.Fatalf("generated YAML invalid: %v", err)
+	}
+	if parsed.MixedPort != 7890 || !parsed.AllowLAN {
+		t.Errorf("unexpected port/lan settings: %+v", parsed)
+	}
+	if len(parsed.Authentication) != 1 || parsed.Authentication[0] != "alice:s3cretPass" {
+		t.Errorf("unexpected authentication config: %+v", parsed.Authentication)
+	}
+	if len(parsed.ProxyGroups) != 4 {
+		t.Errorf("expected 4 proxy-groups, got %d", len(parsed.ProxyGroups))
+	}
+	hasCNDirect := false
+	for _, r := range parsed.Rules {
+		if r == "GEOSITE,cn,DIRECT" {
+			hasCNDirect = true
+			break
+		}
+	}
+	if !hasCNDirect {
+		t.Errorf("missing GEOSITE,cn,DIRECT rule")
+	}
+}
+
+func TestHysteresisPreventsPoolFlapping(t *testing.T) {
+	settings := config.DefaultSettings()
+	settings.PreferredRegion = "HK"
+	settings.VideoPoolSize = 1
+	settings.GeneralPoolSize = 1
+
+	state := config.AppState{
+		Settings: settings,
+		RawProxies: []map[string]any{
+			{"name": "HK-Incumbent", "type": "vmess", "server": "hk1.example.com", "port": 443},
+			{"name": "HK-Challenger", "type": "vmess", "server": "hk2.example.com", "port": 443},
+		},
+		Metrics: map[string]*config.NodeMetric{
+			"HK-Incumbent":  {Name: "HK-Incumbent", Region: "HK", LatencyMs: 52, SpeedMbps: 95},
+			"HK-Challenger": {Name: "HK-Challenger", Region: "HK", LatencyMs: 48, SpeedMbps: 100},
+		},
+	}
+
+	prev := PoolSnapshot{
+		VideoPool:   []string{"HK-Incumbent"},
+		GeneralPool: []string{"HK-Incumbent"},
+	}
+
+	_, pool, err := GenerateConfigWithPrev(state, prev, 7890, "127.0.0.1:9091", "sec", 17891)
+	if err != nil {
+		t.Fatalf("GenerateConfigWithPrev failed: %v", err)
+	}
+	if len(pool.VideoPool) != 1 || pool.VideoPool[0] != "HK-Incumbent" {
+		t.Fatalf("expected hysteresis to retain HK-Incumbent in VideoPool, got %+v", pool.VideoPool)
+	}
+	if len(pool.GeneralPool) != 1 || pool.GeneralPool[0] != "HK-Incumbent" {
+		t.Fatalf("expected hysteresis to retain HK-Incumbent in GeneralPool, got %+v", pool.GeneralPool)
+	}
+}
+
+func TestVideoPoolSpeedFloor(t *testing.T) {
+	settings := config.DefaultSettings()
+	settings.PreferredRegion = "HK"
+	settings.VideoPoolSize = 4
+
+	state := config.AppState{
+		Settings: settings,
+		RawProxies: []map[string]any{
+			{"name": "HK-Ultra", "type": "vmess", "server": "hk1.example.com", "port": 443},
+			{"name": "HK-Fast", "type": "vmess", "server": "hk2.example.com", "port": 443},
+			{"name": "HK-Slow", "type": "vmess", "server": "hk3.example.com", "port": 443},
+		},
+		Metrics: map[string]*config.NodeMetric{
+			"HK-Ultra": {Name: "HK-Ultra", Region: "HK", LatencyMs: 40, SpeedMbps: 200},
+			"HK-Fast":  {Name: "HK-Fast", Region: "HK", LatencyMs: 45, SpeedMbps: 120},
+			"HK-Slow":  {Name: "HK-Slow", Region: "HK", LatencyMs: 30, SpeedMbps: 20},
+		},
+	}
+
+	_, pool, err := GenerateConfig(state, 7890, "127.0.0.1:9091", "sec", 17891)
+	if err != nil {
+		t.Fatalf("GenerateConfig failed: %v", err)
+	}
+	if len(pool.VideoPool) != 2 || pool.VideoPool[0] != "HK-Ultra" || pool.VideoPool[1] != "HK-Fast" {
+		t.Fatalf("expected HK-Slow to be filtered by 50%% speed floor, got %+v", pool.VideoPool)
+	}
+}
+
+func TestSceneScoringDifferentiatesVideoAndGeneral(t *testing.T) {
+	settings := config.DefaultSettings()
+	settings.PreferredRegion = "AUTO"
+	settings.VideoPoolSize = 1
+	settings.GeneralPoolSize = 1
+
+	state := config.AppState{
+		Settings: settings,
+		RawProxies: []map[string]any{
+			{"name": "Bandwidth-King", "type": "vmess", "server": "n1.example.com", "port": 443},
+			{"name": "LowLat-King", "type": "vmess", "server": "n2.example.com", "port": 443},
+		},
+		Metrics: map[string]*config.NodeMetric{
+			"Bandwidth-King": {Name: "Bandwidth-King", Region: "US", LatencyMs: 180, SpeedMbps: 300, SuccessCount: 10},
+			"LowLat-King":    {Name: "LowLat-King", Region: "HK", LatencyMs: 25, SpeedMbps: 30, SuccessCount: 10},
+		},
+	}
+
+	_, pool, err := GenerateConfig(state, 7890, "127.0.0.1:9091", "sec", 17891)
+	if err != nil {
+		t.Fatalf("GenerateConfig failed: %v", err)
+	}
+	if len(pool.VideoPool) != 1 || pool.VideoPool[0] != "Bandwidth-King" {
+		t.Fatalf("expected VideoPool to prefer Bandwidth-King, got %+v", pool.VideoPool)
+	}
+	if len(pool.GeneralPool) != 1 || pool.GeneralPool[0] != "LowLat-King" {
+		t.Fatalf("expected GeneralPool to prefer LowLat-King, got %+v", pool.GeneralPool)
+	}
+}
+
+func TestSpeedTestFailedAndUntestedDoNotBeatMeasuredNodes(t *testing.T) {
+	settings := config.DefaultSettings()
+	settings.PreferredRegion = "AUTO"
+	settings.VideoPoolSize = 4
+	settings.GeneralPoolSize = 3
+
+	state := config.AppState{
+		Settings: settings,
+		RawProxies: []map[string]any{
+			{"name": "Measured-Fast", "type": "vless", "server": "s1.example.com", "port": 443},
+			{"name": "Speed-Failed", "type": "vless", "server": "s2.example.com", "port": 443},
+			{"name": "Untested-Node", "type": "vless", "server": "s3.example.com", "port": 443},
+		},
+		Metrics: map[string]*config.NodeMetric{
+			"Measured-Fast": {Name: "Measured-Fast", Region: "JP", LatencyMs: 400, SpeedMbps: 6.5, SuccessCount: 5},
+			"Speed-Failed":  {Name: "Speed-Failed", Region: "JP", LatencyMs: 300, SpeedMbps: 0, SpeedTestFailed: true, SuccessCount: 5},
+			"Untested-Node": {Name: "Untested-Node", Region: "US", LatencyMs: 390, SpeedMbps: 0, SuccessCount: 5},
+		},
+	}
+
+	_, pool, err := GenerateConfig(state, 7890, "127.0.0.1:9091", "sec", 17891)
+	if err != nil {
+		t.Fatalf("GenerateConfig failed: %v", err)
+	}
+	if len(pool.VideoPool) != 1 || pool.VideoPool[0] != "Measured-Fast" {
+		t.Fatalf("expected only Measured-Fast in VideoPool after 50%% floor, got %+v", pool.VideoPool)
+	}
+	if len(pool.GeneralPool) != 3 || pool.GeneralPool[0] != "Measured-Fast" {
+		t.Fatalf("expected Measured-Fast first in GeneralPool, got %+v", pool.GeneralPool)
+	}
+	if pool.GeneralPool[1] != "Untested-Node" || pool.GeneralPool[2] != "Speed-Failed" {
+		t.Fatalf("expected Untested-Node before Speed-Failed in GeneralPool, got %+v", pool.GeneralPool)
+	}
+}
+
+func TestParallelPoolServerDiversity(t *testing.T) {
+	settings := config.DefaultSettings()
+	settings.PreferredRegion = "AUTO"
+	settings.VideoPoolSize = 3
+	settings.GeneralPoolSize = 3
+
+	state := config.AppState{
+		Settings: settings,
+		RawProxies: []map[string]any{
+			{"name": "Shared-A1", "type": "vless", "server": "shared.example.com", "port": 443},
+			{"name": "Shared-A2", "type": "vless", "server": "shared.example.com", "port": 443},
+			{"name": "Unique-B", "type": "vless", "server": "unique.example.com", "port": 443},
+		},
+		Metrics: map[string]*config.NodeMetric{
+			"Shared-A1": {Name: "Shared-A1", Region: "SG", LatencyMs: 50, SpeedMbps: 100, SuccessCount: 5},
+			"Shared-A2": {Name: "Shared-A2", Region: "SG", LatencyMs: 55, SpeedMbps: 95, SuccessCount: 5},
+			"Unique-B":  {Name: "Unique-B", Region: "SG", LatencyMs: 80, SpeedMbps: 80, SuccessCount: 5},
+		},
+	}
+
+	_, pool, err := GenerateConfig(state, 7890, "127.0.0.1:9091", "sec", 17891)
+	if err != nil {
+		t.Fatalf("GenerateConfig failed: %v", err)
+	}
+	if len(pool.VideoPool) != 3 || pool.VideoPool[0] != "Shared-A1" || pool.VideoPool[1] != "Unique-B" || pool.VideoPool[2] != "Shared-A2" {
+		t.Fatalf("expected distinct servers prioritized in VideoPool, got %+v", pool.VideoPool)
+	}
+	if len(pool.GeneralPool) != 3 || pool.GeneralPool[0] != "Shared-A1" || pool.GeneralPool[1] != "Unique-B" || pool.GeneralPool[2] != "Shared-A2" {
+		t.Fatalf("expected distinct servers prioritized in GeneralPool, got %+v", pool.GeneralPool)
+	}
+}
+
+func TestGeneratedGroupsHardening(t *testing.T) {
+	settings := config.DefaultSettings()
+	state := config.AppState{
+		Settings: settings,
+		RawProxies: []map[string]any{
+			{"name": "SG-1", "type": "vless", "server": "sg1.example.com", "port": 443},
+		},
+		Metrics: map[string]*config.NodeMetric{
+			"SG-1": {Name: "SG-1", Region: "SG", LatencyMs: 50, SpeedMbps: 10},
+		},
+	}
+
+	out, _, err := GenerateConfig(state, 7890, "127.0.0.1:9091", "sec", 17891)
+	if err != nil {
+		t.Fatalf("GenerateConfig failed: %v", err)
+	}
+
+	var parsed struct {
+		ProxyGroups []map[string]any `yaml:"proxy-groups"`
+	}
+	if err := yaml.Unmarshal(out, &parsed); err != nil {
+		t.Fatalf("yaml.Unmarshal failed: %v", err)
+	}
+
+	checked := 0
+	for _, g := range parsed.ProxyGroups {
+		name, _ := g["name"].(string)
+		if name == GroupVideo || name == GroupStreaming || name == GroupGeneral {
+			checked++
+			if g["url"] != "https://www.gstatic.com/generate_204" {
+				t.Errorf("group %s unexpected url: %v", name, g["url"])
+			}
+			if g["interval"] != 60 {
+				t.Errorf("group %s expected interval 60, got %v", name, g["interval"])
+			}
+			if lazy, ok := g["lazy"].(bool); !ok || lazy {
+				t.Errorf("group %s expected lazy=false, got %v (ok=%v)", name, g["lazy"], ok)
+			}
+		}
+	}
+	if checked != 3 {
+		t.Fatalf("expected 3 hardened groups, checked %d", checked)
+	}
+}

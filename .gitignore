@@ -1,0 +1,14 @@
+# Go build artifacts
+/bin/
+parallel
+*.exe
+*.test
+*.out
+coverage.txt
+
+# Runtime data and secrets
+data/
+.env
+
+# OS files
+.DS_Store

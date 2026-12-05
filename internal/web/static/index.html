@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Parallel · 单端口多节点并行代理</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <section id="login-view" class="login-screen">
+    <div class="login-card">
+      <h1>Parallel 并行代理控制台</h1>
+      <p class="muted">单端口统一接入 · 流媒体自动解锁 · 多节点并行加速</p>
+      <form id="login-form" class="stack">
+        <label for="token-input">管理令牌 (ADMIN_TOKEN)</label>
+        <input id="token-input" type="password" autocomplete="current-password" placeholder="输入管理令牌登录" required>
+        <button type="submit" class="btn btn-primary">登录控制台</button>
+      </form>
+    </div>
+  </section>
+
+  <main id="app-view" class="container hidden">
+    <header class="topbar card">
+      <div class="topbar-left">
+        <h1>Parallel</h1>
+        <span id="engine-badge" class="badge badge-warn">检测中</span>
+        <span class="mono endpoint-chip" id="proxy-endpoint">代理入口: --:7890</span>
+      </div>
+      <div class="topbar-stats">
+        <div class="stat-pill">
+          <span class="stat-label">实时下行</span>
+          <span id="dl-rate" class="stat-val mono">0 B/s</span>
+        </div>
+        <div class="stat-pill">
+          <span class="stat-label">实时上行</span>
+          <span id="ul-rate" class="stat-val mono">0 B/s</span>
+        </div>
+        <div class="stat-pill">
+          <span class="stat-label">并行连接</span>
+          <span id="active-conns" class="stat-val mono">0</span>
+        </div>
+        <button id="logout-btn" type="button" class="btn btn-ghost">退出</button>
+      </div>
+    </header>
+
+    <section class="grid-two">
+      <article class="card">
+        <div class="card-header">
+          <h2>订阅管理与测速</h2>
+          <span id="sub-meta" class="muted small">尚未导入订阅</span>
+        </div>
+        <form id="import-form" class="stack">
+          <label for="sub-url">Clash 订阅链接</label>
+          <div class="row">
+            <input id="sub-url" type="url" placeholder="https://example.com/api/v1/client/subscribe?token=...">
+            <button type="submit" class="btn btn-primary">导入订阅</button>
+          </div>
+          <details>
+            <summary class="muted small">或直接粘贴 Clash YAML / Base64 内容</summary>
+            <textarea id="sub-yaml" rows="4" placeholder="proxies:&#10;  - name: ..."></textarea>
+          </details>
+        </form>
+        <div class="action-bar">
+          <button id="refresh-sub-btn" type="button" class="btn btn-secondary">更新当前订阅</button>
+          <button id="probe-latency-btn" type="button" class="btn btn-secondary">测延迟</button>
+          <button id="probe-speed-btn" type="button" class="btn btn-accent">测带宽 + 流媒体解锁</button>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-header">
+          <h2>并行分流策略设置</h2>
+          <span class="muted small">保存后无感热重载</span>
+        </div>
+        <form id="settings-form" class="settings-grid">
+          <div class="field">
+            <label for="pref-region">优先地区（视频 / 流媒体）</label>
+            <select id="pref-region">
+              <option value="HK">香港 (HK)</option>
+              <option value="JP">日本 (JP)</option>
+              <option value="TW">台湾 (TW)</option>
+              <option value="SG">新加坡 (SG)</option>
+              <option value="US">美国 (US)</option>
+              <option value="AUTO">自动全局优选 (AUTO)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="video-pool-size">视频并行池节点数 (1-20)</label>
+            <input id="video-pool-size" type="number" min="1" max="20" value="4">
+          </div>
+          <div class="field">
+            <label for="general-pool-size">日常粘性并行池节点数 (1-30)</label>
+            <input id="general-pool-size" type="number" min="1" max="30" value="6">
+          </div>
+          <div class="field">
+            <label for="auto-refresh-hours">自动更新订阅间隔 (小时，0 关闭)</label>
+            <input id="auto-refresh-hours" type="number" min="0" max="720" value="12">
+          </div>
+          <div class="field">
+            <label for="proxy-user">代理账号（可选，留空免密）</label>
+            <input id="proxy-user" type="text" autocomplete="off" placeholder="留空表示局域网免密">
+          </div>
+          <div class="field">
+            <label for="proxy-pass">代理密码（可选）</label>
+            <input id="proxy-pass" type="password" autocomplete="new-password" placeholder="设置或修改代理密码">
+          </div>
+          <div class="field-full">
+            <button type="submit" class="btn btn-primary">保存并热更新规则</button>
+          </div>
+        </form>
+      </article>
+    </section>
+
+    <section class="card">
+      <div class="card-header">
+        <h2>实时并行流量分布</h2>
+        <span id="pool-summary" class="muted small">等待连接...</span>
+      </div>
+      <div id="traffic-bars" class="traffic-bars"></div>
+    </section>
+
+    <section class="card">
+      <div class="card-header">
+        <h2>节点列表 (<span id="node-counts">0/0</span>)</h2>
+        <div class="row compact">
+          <select id="filter-region" aria-label="按地区筛选">
+            <option value="ALL">全部地区</option>
+            <option value="HK">HK</option>
+            <option value="JP">JP</option>
+            <option value="TW">TW</option>
+            <option value="SG">SG</option>
+            <option value="US">US</option>
+            <option value="OTHER">OTHER</option>
+          </select>
+          <select id="filter-status" aria-label="按状态筛选">
+            <option value="ALL">全部状态</option>
+            <option value="HEALTHY">仅可用</option>
+            <option value="POOLS">仅并行池内</option>
+          </select>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>节点名称</th>
+              <th>地区</th>
+              <th>并行池</th>
+              <th>延迟</th>
+              <th>带宽</th>
+              <th>解锁</th>
+              <th>状态</th>
+            </tr>
+          </thead>
+          <tbody id="nodes-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

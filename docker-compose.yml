@@ -1,0 +1,17 @@
+services:
+  parallel:
+    build: .
+    container_name: parallel
+    restart: unless-stopped
+    ports:
+      - "7890:7890" # 唯一对外代理端口 (HTTP + SOCKS5)
+      - "9090:9090" # Web 管理控制台
+    volumes:
+      - ./data:/data
+    environment:
+      - TZ=Asia/Shanghai
+      # 强烈建议在 .env 或启动前设置一个强随机令牌（至少 8 位）
+      # 若留空，程序首次启动会自动生成随机令牌并写入 ./data/admin_token
+      - ADMIN_TOKEN=${ADMIN_TOKEN:-}
+      # 若通过 HTTPS 反向代理访问 Web 面板，请改为 true
+      - COOKIE_SECURE=false
