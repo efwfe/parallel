@@ -66,7 +66,11 @@ func main() {
 		os.Exit(1)
 	}
 
-	go mgr.Run(ctx)
+	mgrDone := make(chan struct{})
+	go func() {
+		defer close(mgrDone)
+		mgr.Run(ctx)
+	}()
 	go prober.StartBackgroundLoop(ctx)
 
 	webSrv, err := web.NewServer(ctx, store, mgr, prober, env, logger)
@@ -100,5 +104,10 @@ func main() {
 	defer cancel()
 	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
 		logger.Warn("web server shutdown error", "err", err)
+	}
+	select {
+	case <-mgrDone:
+	case <-shutdownCtx.Done():
+		logger.Warn("timed out waiting for mihomo process to stop")
 	}
 }

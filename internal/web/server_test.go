@@ -144,3 +144,183 @@ func TestWebSecurityHeadersAuthAndCSRF(t *testing.T) {
 		t.Fatalf("expected 200 with CSRF token, got %d", okResp.StatusCode)
 	}
 }
+
+func TestBearerAuthAndScheduleAPI(t *testing.T) {
+	const token = "test-admin-token-123456"
+	ts, store := newTestServer(t, token)
+
+	err := store.SetSubscription(
+		config.SubscriptionInfo{URL: "https://example.com/sub"},
+		[]map[string]any{
+			{"name": "HK-1", "type": "vmess", "server": "hk1.example.com", "port": 443},
+			{"name": "JP-1", "type": "vmess", "server": "jp1.example.com", "port": 443},
+			{"name": "SG-Disabled", "type": "vmess", "server": "sg1.example.com", "port": 443},
+		},
+		map[string]string{
+			"HK-1":        "HK",
+			"JP-1":        "JP",
+			"SG-Disabled": "SG",
+		},
+	)
+	if err != nil {
+		t.Fatalf("SetSubscription: %v", err)
+	}
+	if _, err := store.ToggleNode("SG-Disabled", true); err != nil {
+		t.Fatalf("ToggleNode: %v", err)
+	}
+
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatalf("cookiejar: %v", err)
+	}
+	client := &http.Client{Jar: jar}
+
+	doBearer := func(method, path, body string) *http.Response {
+		t.Helper()
+		var r io.Reader
+		if body != "" {
+			r = strings.NewReader(body)
+		}
+		req, err := http.NewRequest(method, ts.URL+path, r)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		return resp
+	}
+
+	// 1. Bearer auth works on GET /api/me, GET /api/status, GET /api/schedule without cookies or CSRF.
+	meResp := doBearer(http.MethodGet, "/api/me", "")
+	var meBody struct {
+		Authenticated bool   `json:"authenticated"`
+		AuthType      string `json:"authType"`
+	}
+	if err := json.NewDecoder(meResp.Body).Decode(&meBody); err != nil {
+		t.Fatalf("decode /api/me: %v", err)
+	}
+	meResp.Body.Close()
+	if meResp.StatusCode != http.StatusOK || !meBody.Authenticated || meBody.AuthType != "bearer" {
+		t.Fatalf("unexpected /api/me response: status=%d body=%+v", meResp.StatusCode, meBody)
+	}
+
+	statusResp := doBearer(http.MethodGet, "/api/status", "")
+	statusResp.Body.Close()
+	if statusResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on GET /api/status with bearer, got %d", statusResp.StatusCode)
+	}
+
+	schedResp := doBearer(http.MethodGet, "/api/schedule", "")
+	schedResp.Body.Close()
+	if schedResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on GET /api/schedule with bearer, got %d", schedResp.StatusCode)
+	}
+
+	// 2. Invalid Bearer token must fail with 401 even when a valid session cookie exists.
+	loginResp, err := client.Post(ts.URL+"/api/login", "application/json", strings.NewReader(`{"token":"`+token+`"}`))
+	if err != nil {
+		t.Fatalf("login: %v", err)
+	}
+	loginResp.Body.Close()
+	if loginResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 login, got %d", loginResp.StatusCode)
+	}
+
+	badBearerReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/schedule", nil)
+	badBearerReq.Header.Set("Authorization", "Bearer wrong-token")
+	badBearerResp, err := client.Do(badBearerReq)
+	if err != nil {
+		t.Fatalf("bad bearer request: %v", err)
+	}
+	badBearerResp.Body.Close()
+	if badBearerResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for invalid bearer even with session cookie, got %d", badBearerResp.StatusCode)
+	}
+
+	// 3. Reject unknown or disabled nodes on POST /api/schedule/pools.
+	unknownResp := doBearer(http.MethodPost, "/api/schedule/pools", `{"video":["Missing-Node"]}`)
+	unknownResp.Body.Close()
+	if unknownResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unknown node, got %d", unknownResp.StatusCode)
+	}
+
+	disabledResp := doBearer(http.MethodPost, "/api/schedule/pools", `{"video":["SG-Disabled"]}`)
+	disabledResp.Body.Close()
+	if disabledResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for disabled node, got %d", disabledResp.StatusCode)
+	}
+
+	// 4. Pin video and streaming pools via POST /api/schedule/pools.
+	pinResp := doBearer(http.MethodPost, "/api/schedule/pools", `{"video":["JP-1"],"streaming":["HK-1"]}`)
+	var pinBody struct {
+		OK    bool `json:"ok"`
+		Pools struct {
+			VideoPool     []string `json:"videoPool"`
+			StreamingPool []string `json:"streamingPool"`
+			GeneralPool   []string `json:"generalPool"`
+		} `json:"pools"`
+		Mode map[string]string `json:"mode"`
+	}
+	if err := json.NewDecoder(pinResp.Body).Decode(&pinBody); err != nil {
+		t.Fatalf("decode pin response: %v", err)
+	}
+	pinResp.Body.Close()
+	if pinResp.StatusCode != http.StatusOK || !pinBody.OK {
+		t.Fatalf("unexpected pin response: status=%d body=%+v", pinResp.StatusCode, pinBody)
+	}
+	if len(pinBody.Pools.VideoPool) != 1 || pinBody.Pools.VideoPool[0] != "JP-1" || pinBody.Mode["video"] != "pinned" {
+		t.Fatalf("unexpected pinned video pool: %+v", pinBody)
+	}
+	if len(pinBody.Pools.StreamingPool) != 1 || pinBody.Pools.StreamingPool[0] != "HK-1" || pinBody.Mode["streaming"] != "pinned" {
+		t.Fatalf("unexpected pinned streaming pool: %+v", pinBody)
+	}
+	if pinBody.Mode["general"] != "auto" {
+		t.Fatalf("expected general pool mode auto, got %q", pinBody.Mode["general"])
+	}
+
+	// 5. Reset single pool with {"pool":"video"}, keeping streaming pinned.
+	resetVideoResp := doBearer(http.MethodPost, "/api/schedule/reset", `{"pool":"video"}`)
+	var resetVideoBody struct {
+		OK   bool              `json:"ok"`
+		Mode map[string]string `json:"mode"`
+	}
+	if err := json.NewDecoder(resetVideoResp.Body).Decode(&resetVideoBody); err != nil {
+		t.Fatalf("decode reset video response: %v", err)
+	}
+	resetVideoResp.Body.Close()
+	if resetVideoResp.StatusCode != http.StatusOK || !resetVideoBody.OK || resetVideoBody.Mode["video"] != "auto" || resetVideoBody.Mode["streaming"] != "pinned" {
+		t.Fatalf("unexpected reset video response: status=%d body=%+v", resetVideoResp.StatusCode, resetVideoBody)
+	}
+
+	// 6. Clear streaming pool with empty slice [] via partial update.
+	clearStreamResp := doBearer(http.MethodPost, "/api/schedule/pools", `{"streaming":[]}`)
+	var clearStreamBody struct {
+		Mode map[string]string `json:"mode"`
+	}
+	if err := json.NewDecoder(clearStreamResp.Body).Decode(&clearStreamBody); err != nil {
+		t.Fatalf("decode clear stream response: %v", err)
+	}
+	clearStreamResp.Body.Close()
+	if clearStreamResp.StatusCode != http.StatusOK || clearStreamBody.Mode["streaming"] != "auto" {
+		t.Fatalf("expected streaming mode auto after [], got status=%d body=%+v", clearStreamResp.StatusCode, clearStreamBody)
+	}
+
+	// 7. Reset all with empty body and trigger rebalance with empty body.
+	resetAllResp := doBearer(http.MethodPost, "/api/schedule/reset", "")
+	resetAllResp.Body.Close()
+	if resetAllResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on empty-body /api/schedule/reset, got %d", resetAllResp.StatusCode)
+	}
+
+	rebalanceResp := doBearer(http.MethodPost, "/api/schedule/rebalance", "")
+	rebalanceResp.Body.Close()
+	if rebalanceResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on empty-body /api/schedule/rebalance, got %d", rebalanceResp.StatusCode)
+	}
+}

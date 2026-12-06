@@ -196,12 +196,20 @@ type SubscriptionInfo struct {
 	UpdatedAt time.Time `json:"updatedAt"`
 }
 
+// PoolOverrides stores optional user-pinned node lists for each parallel pool.
+type PoolOverrides struct {
+	Video     []string `json:"video,omitempty"`
+	Streaming []string `json:"streaming,omitempty"`
+	General   []string `json:"general,omitempty"`
+}
+
 // AppState is the persisted application state.
 type AppState struct {
-	Settings     Settings               `json:"settings"`
-	Subscription SubscriptionInfo       `json:"subscription"`
-	RawProxies   []map[string]any       `json:"rawProxies"`
-	Metrics      map[string]*NodeMetric `json:"metrics"`
+	Settings      Settings               `json:"settings"`
+	Subscription  SubscriptionInfo       `json:"subscription"`
+	RawProxies    []map[string]any       `json:"rawProxies"`
+	Metrics       map[string]*NodeMetric `json:"metrics"`
+	PoolOverrides PoolOverrides          `json:"poolOverrides,omitempty"`
 }
 
 // Store provides thread-safe atomic persistence for AppState.
@@ -273,10 +281,11 @@ func (s *Store) Snapshot() AppState {
 	defer s.mu.RUnlock()
 
 	cp := AppState{
-		Settings:     s.state.Settings,
-		Subscription: s.state.Subscription,
-		RawProxies:   make([]map[string]any, len(s.state.RawProxies)),
-		Metrics:      make(map[string]*NodeMetric, len(s.state.Metrics)),
+		Settings:      s.state.Settings,
+		Subscription:  s.state.Subscription,
+		RawProxies:    make([]map[string]any, len(s.state.RawProxies)),
+		Metrics:       make(map[string]*NodeMetric, len(s.state.Metrics)),
+		PoolOverrides: clonePoolOverrides(s.state.PoolOverrides),
 	}
 	for i, p := range s.state.RawProxies {
 		m := make(map[string]any, len(p))
@@ -348,8 +357,139 @@ func (s *Store) SetSubscription(info SubscriptionInfo, proxies []map[string]any,
 	s.state.Subscription = info
 	s.state.RawProxies = proxies
 	s.state.Metrics = newMetrics
+	s.state.PoolOverrides = PoolOverrides{
+		Video:     pruneOverrideNames(s.state.PoolOverrides.Video, newMetrics),
+		Streaming: pruneOverrideNames(s.state.PoolOverrides.Streaming, newMetrics),
+		General:   pruneOverrideNames(s.state.PoolOverrides.General, newMetrics),
+	}
 	s.mu.Unlock()
 	return s.Save()
+}
+
+// UpdatePoolOverrides validates node names against enabled metrics, updates non-nil overrides, and persists state.
+func (s *Store) UpdatePoolOverrides(video, streaming, general *[]string) (PoolOverrides, error) {
+	s.mu.Lock()
+	next := clonePoolOverrides(s.state.PoolOverrides)
+	if video != nil {
+		cleaned, err := validateOverrideList(*video, s.state.Metrics)
+		if err != nil {
+			s.mu.Unlock()
+			return PoolOverrides{}, fmt.Errorf("video pool: %w", err)
+		}
+		next.Video = cleaned
+	}
+	if streaming != nil {
+		cleaned, err := validateOverrideList(*streaming, s.state.Metrics)
+		if err != nil {
+			s.mu.Unlock()
+			return PoolOverrides{}, fmt.Errorf("streaming pool: %w", err)
+		}
+		next.Streaming = cleaned
+	}
+	if general != nil {
+		cleaned, err := validateOverrideList(*general, s.state.Metrics)
+		if err != nil {
+			s.mu.Unlock()
+			return PoolOverrides{}, fmt.Errorf("general pool: %w", err)
+		}
+		next.General = cleaned
+	}
+	s.state.PoolOverrides = next
+	out := clonePoolOverrides(next)
+	s.mu.Unlock()
+
+	if err := s.Save(); err != nil {
+		return PoolOverrides{}, err
+	}
+	return out, nil
+}
+
+// ResetPoolOverrides clears one or all pool overrides and persists state.
+func (s *Store) ResetPoolOverrides(pool string) (PoolOverrides, error) {
+	target := strings.ToLower(strings.TrimSpace(pool))
+	if target == "" {
+		target = "all"
+	}
+
+	s.mu.Lock()
+	next := clonePoolOverrides(s.state.PoolOverrides)
+	switch target {
+	case "all":
+		next = PoolOverrides{}
+	case "video":
+		next.Video = nil
+	case "streaming":
+		next.Streaming = nil
+	case "general":
+		next.General = nil
+	default:
+		s.mu.Unlock()
+		return PoolOverrides{}, fmt.Errorf("unsupported pool %q", pool)
+	}
+	s.state.PoolOverrides = next
+	out := clonePoolOverrides(next)
+	s.mu.Unlock()
+
+	if err := s.Save(); err != nil {
+		return PoolOverrides{}, err
+	}
+	return out, nil
+}
+
+func clonePoolOverrides(in PoolOverrides) PoolOverrides {
+	return PoolOverrides{
+		Video:     append([]string(nil), in.Video...),
+		Streaming: append([]string(nil), in.Streaming...),
+		General:   append([]string(nil), in.General...),
+	}
+}
+
+func pruneOverrideNames(names []string, metrics map[string]*NodeMetric) []string {
+	if len(names) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(names))
+	seen := make(map[string]bool, len(names))
+	for _, raw := range names {
+		name := strings.TrimSpace(raw)
+		if name == "" || seen[name] {
+			continue
+		}
+		if m, ok := metrics[name]; ok && m != nil {
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func validateOverrideList(names []string, metrics map[string]*NodeMetric) ([]string, error) {
+	if len(names) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(names))
+	seen := make(map[string]bool, len(names))
+	for _, raw := range names {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			return nil, errors.New("node name cannot be empty")
+		}
+		m, ok := metrics[name]
+		if !ok || m == nil {
+			return nil, fmt.Errorf("node %q not found", name)
+		}
+		if m.Disabled {
+			return nil, fmt.Errorf("node %q is disabled", name)
+		}
+		if !seen[name] {
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	return out, nil
 }
 
 // UpdateMetrics applies a mutator under write lock and persists state.

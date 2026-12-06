@@ -157,6 +157,10 @@ func NewServer(
 	mux.HandleFunc("/api/probe/latency", s.requireAuth(true, s.handleProbeLatency))
 	mux.HandleFunc("/api/probe/speed", s.requireAuth(true, s.handleProbeSpeed))
 	mux.HandleFunc("/api/settings", s.requireAuth(true, s.handleUpdateSettings))
+	mux.HandleFunc("/api/schedule", s.requireAuth(false, s.handleGetSchedule))
+	mux.HandleFunc("/api/schedule/pools", s.requireAuth(true, s.handleSetSchedulePools))
+	mux.HandleFunc("/api/schedule/reset", s.requireAuth(true, s.handleResetSchedule))
+	mux.HandleFunc("/api/schedule/rebalance", s.requireAuth(true, s.handleRebalanceSchedule))
 	mux.Handle("/", http.FileServer(http.FS(subFS)))
 
 	s.handler = s.withSecurityMiddleware(mux)
@@ -201,6 +205,29 @@ func (s *Server) withSecurityMiddleware(next http.Handler) http.Handler {
 
 func (s *Server) requireAuth(checkCSRF bool, next func(http.ResponseWriter, *http.Request, sessionEntry)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if authHeader := strings.TrimSpace(r.Header.Get("Authorization")); authHeader != "" {
+			if len(authHeader) <= 7 || !strings.EqualFold(authHeader[:7], "Bearer ") {
+				if !s.loginLimiter.Allow(clientIP(r)) {
+					writeError(w, http.StatusTooManyRequests, "too many authentication attempts")
+					return
+				}
+				writeError(w, http.StatusUnauthorized, "invalid authorization header")
+				return
+			}
+			token := strings.TrimSpace(authHeader[7:])
+			gotDigest := sha256.Sum256([]byte(token))
+			if token == "" || subtle.ConstantTimeCompare(gotDigest[:], s.adminDigest[:]) != 1 {
+				if !s.loginLimiter.Allow(clientIP(r)) {
+					writeError(w, http.StatusTooManyRequests, "too many authentication attempts")
+					return
+				}
+				writeError(w, http.StatusUnauthorized, "invalid bearer token")
+				return
+			}
+			next(w, r, sessionEntry{})
+			return
+		}
+
 		cookie, err := r.Cookie(sessionCookieName)
 		if err != nil || cookie.Value == "" {
 			writeError(w, http.StatusUnauthorized, "authentication required")
@@ -326,8 +353,16 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, sess sessionEn
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	if sess.csrfToken == "" {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"authenticated": true,
+			"authType":      "bearer",
+		})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"authenticated": true,
+		"authType":      "session",
 		"csrfToken":     sess.csrfToken,
 	})
 }
@@ -409,7 +444,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, _ sessionE
 			"proxyPassSet":     state.Settings.ProxyPass != "",
 			"autoRefreshHours": state.Settings.AutoRefreshHours,
 		},
-		"pools": pool,
+		"pools":         pool,
+		"poolOverrides": state.PoolOverrides,
 		"traffic": map[string]any{
 			"downloadTotal":   conns.DownloadTotal,
 			"uploadTotal":     conns.UploadTotal,
@@ -673,6 +709,143 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request, _ 
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+func (s *Server) handleGetSchedule(w http.ResponseWriter, r *http.Request, _ sessionEntry) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	state := s.store.Snapshot()
+	pool := s.prober.PoolSnapshot()
+	writeJSON(w, http.StatusOK, s.buildSchedulePayload(false, state, pool))
+}
+
+func (s *Server) handleSetSchedulePools(w http.ResponseWriter, r *http.Request, _ sessionEntry) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req struct {
+		Video     *[]string `json:"video"`
+		Streaming *[]string `json:"streaming"`
+		General   *[]string `json:"general"`
+	}
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if req.Video == nil && req.Streaming == nil && req.General == nil {
+		writeError(w, http.StatusBadRequest, "provide at least one pool override (video, streaming, or general)")
+		return
+	}
+
+	if _, err := s.store.UpdatePoolOverrides(req.Video, req.Streaming, req.General); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.prober.ApplyConfig(r.Context()); err != nil {
+		s.logger.Error("apply config after schedule pool update failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to reload proxy config")
+		return
+	}
+
+	state := s.store.Snapshot()
+	pool := s.prober.PoolSnapshot()
+	writeJSON(w, http.StatusOK, s.buildSchedulePayload(true, state, pool))
+}
+
+func (s *Server) handleResetSchedule(w http.ResponseWriter, r *http.Request, _ sessionEntry) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req struct {
+		Pool string `json:"pool"`
+	}
+	if err := decodeOptionalJSONBody(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	if _, err := s.store.ResetPoolOverrides(req.Pool); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.prober.ApplyConfig(r.Context()); err != nil {
+		s.logger.Error("apply config after schedule reset failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to reload proxy config")
+		return
+	}
+
+	state := s.store.Snapshot()
+	pool := s.prober.PoolSnapshot()
+	writeJSON(w, http.StatusOK, s.buildSchedulePayload(true, state, pool))
+}
+
+func (s *Server) handleRebalanceSchedule(w http.ResponseWriter, r *http.Request, _ sessionEntry) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req struct {
+		ProbeLatency bool `json:"probeLatency"`
+	}
+	if err := decodeOptionalJSONBody(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	if req.ProbeLatency {
+		if err := s.prober.RunLatencyTest(r.Context()); err != nil {
+			s.logger.Error("latency probe during rebalance failed", "err", err)
+			writeError(w, http.StatusInternalServerError, "failed to run latency probe")
+			return
+		}
+	}
+	if err := s.prober.ApplyConfig(r.Context()); err != nil {
+		s.logger.Error("apply config during rebalance failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to reload proxy config")
+		return
+	}
+
+	state := s.store.Snapshot()
+	pool := s.prober.PoolSnapshot()
+	writeJSON(w, http.StatusOK, s.buildSchedulePayload(true, state, pool))
+}
+
+func (s *Server) buildSchedulePayload(includeOK bool, state config.AppState, pool mihomo.PoolSnapshot) map[string]any {
+	modeOf := func(override []string) string {
+		if len(override) > 0 {
+			return "pinned"
+		}
+		return "auto"
+	}
+	payload := map[string]any{
+		"pools":     pool,
+		"overrides": state.PoolOverrides,
+		"mode": map[string]string{
+			"video":     modeOf(state.PoolOverrides.Video),
+			"streaming": modeOf(state.PoolOverrides.Streaming),
+			"general":   modeOf(state.PoolOverrides.General),
+		},
+		"settings": map[string]any{
+			"preferredRegion":  state.Settings.PreferredRegion,
+			"videoPoolSize":    state.Settings.VideoPoolSize,
+			"generalPoolSize":  state.Settings.GeneralPoolSize,
+			"proxyUser":        state.Settings.ProxyUser,
+			"proxyPassSet":     state.Settings.ProxyPass != "",
+			"autoRefreshHours": state.Settings.AutoRefreshHours,
+		},
+		"testing": map[string]bool{
+			"latency": s.prober.IsLatencyTesting(),
+			"speed":   s.prober.IsSpeedTesting(),
+		},
+	}
+	if includeOK {
+		payload["ok"] = true
+	}
+	return payload
+}
+
 func (s *Server) computeRates(dlTotal, ulTotal int64) (int64, int64) {
 	now := time.Now()
 	s.rateMu.Lock()
@@ -707,6 +880,22 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return errors.New("trailing data after JSON object")
+	}
+	return nil
+}
+
+func decodeOptionalJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
 		return err
 	}
 	if err := dec.Decode(&struct{}{}); err != io.EOF {

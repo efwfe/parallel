@@ -73,11 +73,19 @@ func (p *Prober) ApplyConfig(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if err := p.mgr.Reload(ctx, yamlBytes); err != nil {
+		return err
+	}
 	p.poolMu.Lock()
 	p.lastPool = pool
 	p.hasApplied = true
 	p.poolMu.Unlock()
-	return p.mgr.Reload(ctx, yamlBytes)
+	p.logger.Info("applied mihomo config",
+		"videoPool", pool.VideoPool,
+		"streamingPool", pool.StreamingPool,
+		"generalPool", pool.GeneralPool,
+	)
+	return nil
 }
 
 // ApplyConfigIfChanged regenerates mihomo YAML and reloads only when pool membership changes.
@@ -96,11 +104,25 @@ func (p *Prober) ApplyConfigIfChanged(ctx context.Context) error {
 		p.logger.Debug("pools unchanged; skipping mihomo reload")
 		return nil
 	}
+	videoChanged := !sameStringSet(prev.VideoPool, pool.VideoPool)
+	streamingChanged := !sameStringSet(prev.StreamingPool, pool.StreamingPool)
+	generalChanged := !sameStringSet(prev.GeneralPool, pool.GeneralPool)
+	if err := p.mgr.Reload(ctx, yamlBytes); err != nil {
+		return err
+	}
 	p.poolMu.Lock()
 	p.lastPool = pool
 	p.hasApplied = true
 	p.poolMu.Unlock()
-	return p.mgr.Reload(ctx, yamlBytes)
+	p.logger.Info("pools changed; reloaded mihomo config",
+		"videoChanged", videoChanged,
+		"streamingChanged", streamingChanged,
+		"generalChanged", generalChanged,
+		"videoPool", pool.VideoPool,
+		"streamingPool", pool.StreamingPool,
+		"generalPool", pool.GeneralPool,
+	)
+	return nil
 }
 
 func poolsSameSet(a, b mihomo.PoolSnapshot) bool {
@@ -179,7 +201,7 @@ func (p *Prober) runLatencyInternal(ctx context.Context) error {
 	}
 	close(jobs)
 
-	workers := 10
+	workers := 4
 	if len(targets) < workers {
 		workers = len(targets)
 	}
@@ -361,7 +383,7 @@ func (p *Prober) RunSpeedAndUnlockTest(ctx context.Context) error {
 
 // StartBackgroundLoop runs periodic node health checks and subscription auto-refreshes.
 func (p *Prober) StartBackgroundLoop(ctx context.Context) {
-	healthTicker := time.NewTicker(60 * time.Second)
+	healthTicker := time.NewTicker(120 * time.Second)
 	refreshTicker := time.NewTicker(5 * time.Minute)
 	defer healthTicker.Stop()
 	defer refreshTicker.Stop()

@@ -291,8 +291,14 @@ func TestGeneratedGroupsHardening(t *testing.T) {
 			if g["url"] != "https://www.gstatic.com/generate_204" {
 				t.Errorf("group %s unexpected url: %v", name, g["url"])
 			}
-			if g["interval"] != 60 {
-				t.Errorf("group %s expected interval 60, got %v", name, g["interval"])
+			if g["interval"] != 180 {
+				t.Errorf("group %s expected interval 180, got %v", name, g["interval"])
+			}
+			if name == GroupVideo && g["strategy"] != "consistent-hashing" {
+				t.Errorf("group %s expected strategy consistent-hashing, got %v", name, g["strategy"])
+			}
+			if name == GroupStreaming && g["tolerance"] != 150 {
+				t.Errorf("group %s expected tolerance 150, got %v", name, g["tolerance"])
 			}
 			if lazy, ok := g["lazy"].(bool); !ok || lazy {
 				t.Errorf("group %s expected lazy=false, got %v (ok=%v)", name, g["lazy"], ok)
@@ -301,5 +307,73 @@ func TestGeneratedGroupsHardening(t *testing.T) {
 	}
 	if checked != 3 {
 		t.Fatalf("expected 3 hardened groups, checked %d", checked)
+	}
+}
+
+func TestPoolOverridesPinAndFallback(t *testing.T) {
+	settings := config.DefaultSettings()
+	settings.PreferredRegion = "HK"
+	settings.VideoPoolSize = 2
+	settings.GeneralPoolSize = 2
+
+	state := config.AppState{
+		Settings: settings,
+		RawProxies: []map[string]any{
+			{"name": "HK-Fast", "type": "vmess", "server": "hk1.example.com", "port": 443},
+			{"name": "JP-Slow", "type": "vmess", "server": "jp1.example.com", "port": 443},
+			{"name": "SG-Mid", "type": "vmess", "server": "sg1.example.com", "port": 443},
+			{"name": "US-Disabled", "type": "vmess", "server": "us1.example.com", "port": 443},
+		},
+		Metrics: map[string]*config.NodeMetric{
+			"HK-Fast":     {Name: "HK-Fast", Region: "HK", LatencyMs: 30, SpeedMbps: 150},
+			"JP-Slow":     {Name: "JP-Slow", Region: "JP", LatencyMs: 90, SpeedMbps: 40, UnlockNetflix: true},
+			"SG-Mid":      {Name: "SG-Mid", Region: "SG", LatencyMs: 60, SpeedMbps: 90},
+			"US-Disabled": {Name: "US-Disabled", Region: "US", LatencyMs: 120, SpeedMbps: 200, Disabled: true},
+		},
+		PoolOverrides: config.PoolOverrides{
+			Video:     []string{"JP-Slow", "US-Disabled", "NonExistent"},
+			Streaming: []string{"SG-Mid"},
+			General:   []string{"US-Disabled", "NonExistent"},
+		},
+	}
+
+	_, pool, err := GenerateConfig(state, 7890, "127.0.0.1:9091", "sec", 17891)
+	if err != nil {
+		t.Fatalf("GenerateConfig failed: %v", err)
+	}
+	if len(pool.VideoPool) != 1 || pool.VideoPool[0] != "JP-Slow" {
+		t.Fatalf("expected VideoPool to pin [JP-Slow], got %+v", pool.VideoPool)
+	}
+	if len(pool.StreamingPool) != 1 || pool.StreamingPool[0] != "SG-Mid" {
+		t.Fatalf("expected StreamingPool to pin [SG-Mid], got %+v", pool.StreamingPool)
+	}
+	if len(pool.GeneralPool) != 2 || pool.GeneralPool[0] != "HK-Fast" {
+		t.Fatalf("expected GeneralPool to fall back to auto selection, got %+v", pool.GeneralPool)
+	}
+}
+
+func TestVideoPoolExcludesHighJitterOutliers(t *testing.T) {
+	settings := config.DefaultSettings()
+	settings.PreferredRegion = "AUTO"
+	settings.VideoPoolSize = 4
+
+	state := config.AppState{
+		Settings: settings,
+		RawProxies: []map[string]any{
+			{"name": "Stable-Node", "type": "vless", "server": "s1.example.com", "port": 443},
+			{"name": "Jittery-Node", "type": "vless", "server": "s2.example.com", "port": 443},
+		},
+		Metrics: map[string]*config.NodeMetric{
+			"Stable-Node":  {Name: "Stable-Node", Region: "SG", LatencyMs: 200, LatencyJitterMs: 40, SpeedMbps: 12, SuccessCount: 10},
+			"Jittery-Node": {Name: "Jittery-Node", Region: "JP", LatencyMs: 950, LatencyJitterMs: 520, SpeedMbps: 12, SuccessCount: 10},
+		},
+	}
+
+	_, pool, err := GenerateConfig(state, 7890, "127.0.0.1:9091", "sec", 17891)
+	if err != nil {
+		t.Fatalf("GenerateConfig failed: %v", err)
+	}
+	if len(pool.VideoPool) != 1 || pool.VideoPool[0] != "Stable-Node" {
+		t.Fatalf("expected VideoPool to exclude Jittery-Node, got %+v", pool.VideoPool)
 	}
 }

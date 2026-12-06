@@ -167,10 +167,24 @@ func GenerateConfigWithPrev(state config.AppState, prev PoolSnapshot, proxyPort 
 		poolCandidates = candidates
 	}
 
+	enabledByName := make(map[string]bool, len(candidates))
+	for _, c := range candidates {
+		enabledByName[c.name] = true
+	}
+
 	now := time.Now().UTC()
-	videoNodes := selectVideoPool(poolCandidates, settings.PreferredRegion, settings.VideoPoolSize, toNameSet(prev.VideoPool), now)
-	streamingNodes := selectStreamingPool(poolCandidates, settings.PreferredRegion, toNameSet(prev.StreamingPool), now)
-	generalNodes := selectGeneralPool(poolCandidates, settings.GeneralPoolSize, toNameSet(prev.GeneralPool), now)
+	videoNodes := resolveOverridePool(state.PoolOverrides.Video, enabledByName)
+	if len(videoNodes) == 0 {
+		videoNodes = selectVideoPool(poolCandidates, settings.PreferredRegion, settings.VideoPoolSize, toNameSet(prev.VideoPool), now)
+	}
+	streamingNodes := resolveOverridePool(state.PoolOverrides.Streaming, enabledByName)
+	if len(streamingNodes) == 0 {
+		streamingNodes = selectStreamingPool(poolCandidates, settings.PreferredRegion, toNameSet(prev.StreamingPool), now)
+	}
+	generalNodes := resolveOverridePool(state.PoolOverrides.General, enabledByName)
+	if len(generalNodes) == 0 {
+		generalNodes = selectGeneralPool(poolCandidates, settings.GeneralPoolSize, toNameSet(prev.GeneralPool), now)
+	}
 
 	snapshot.VideoPool = videoNodes
 	snapshot.StreamingPool = streamingNodes
@@ -195,9 +209,9 @@ func GenerateConfigWithPrev(state config.AppState, prev PoolSnapshot, proxyPort 
 		{
 			"name":     GroupVideo,
 			"type":     "load-balance",
-			"strategy": "round-robin",
+			"strategy": "consistent-hashing",
 			"url":      DefaultTestURL,
-			"interval": 60,
+			"interval": 180,
 			"lazy":     false,
 			"proxies":  videoTargets,
 		},
@@ -205,9 +219,9 @@ func GenerateConfigWithPrev(state config.AppState, prev PoolSnapshot, proxyPort 
 			"name":      GroupStreaming,
 			"type":      "url-test",
 			"url":       DefaultTestURL,
-			"interval":  60,
+			"interval":  180,
 			"lazy":      false,
-			"tolerance": 50,
+			"tolerance": 150,
 			"proxies":   streamingTargets,
 		},
 		{
@@ -215,7 +229,7 @@ func GenerateConfigWithPrev(state config.AppState, prev PoolSnapshot, proxyPort 
 			"type":     "load-balance",
 			"strategy": "consistent-hashing",
 			"url":      DefaultTestURL,
-			"interval": 60,
+			"interval": 180,
 			"lazy":     false,
 			"proxies":  generalTargets,
 		},
@@ -306,7 +320,7 @@ func scoreNode(n rankedNode, scene poolScene, now time.Time, isIncumbent bool) f
 	var score float64
 	switch scene {
 	case sceneVideo:
-		score = 0.50*speedScore + 0.20*latScore + 0.20*reliability + 0.10*jitterScore
+		score = 0.40*speedScore + 0.25*latScore + 0.15*reliability + 0.20*jitterScore
 	case sceneStreaming:
 		score = 0.35*reliability + 0.30*latScore + 0.20*jitterScore + 0.15*speedScore
 	default:
@@ -392,6 +406,17 @@ func selectVideoPool(candidates []rankedNode, preferredRegion string, limit int,
 		}
 	}
 
+	stable := make([]rankedNode, 0, len(ranked))
+	for _, n := range ranked {
+		effLat := effectiveLatency(n)
+		if n.jitterMs <= 300 && (effLat <= 0 || effLat <= 800) {
+			stable = append(stable, n)
+		}
+	}
+	if len(stable) > 0 {
+		ranked = stable
+	}
+
 	return takeDiverseNames(ranked, limit)
 }
 
@@ -430,6 +455,26 @@ func selectGeneralPool(candidates []rankedNode, limit int, prevSet map[string]bo
 	}
 	ranked := rankForScene(candidates, sceneGeneral, prevSet, now)
 	return takeDiverseNames(ranked, limit)
+}
+
+func resolveOverridePool(override []string, enabledByName map[string]bool) []string {
+	if len(override) == 0 || len(enabledByName) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(override))
+	seen := make(map[string]bool, len(override))
+	for _, raw := range override {
+		name := strings.TrimSpace(raw)
+		if name == "" || seen[name] || !enabledByName[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func toNameSet(names []string) map[string]bool {
