@@ -92,6 +92,7 @@ func (m *Manager) Run(ctx context.Context) {
 		}
 		start := time.Now()
 		cmd := exec.CommandContext(ctx, m.binPath, "-d", m.workDir, "-f", m.configPath)
+		configureCmd(cmd)
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 

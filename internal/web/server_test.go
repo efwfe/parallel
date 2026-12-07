@@ -324,3 +324,114 @@ func TestBearerAuthAndScheduleAPI(t *testing.T) {
 		t.Fatalf("expected 200 on empty-body /api/schedule/rebalance, got %d", rebalanceResp.StatusCode)
 	}
 }
+
+func TestDesktopModeLoopbackAutoSession(t *testing.T) {
+	dir := t.TempDir()
+	store, err := config.NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	mgr, err := mihomo.NewManager("/bin/true", "", dir, "127.0.0.1:9091", "ctrl-secret", logger)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	prober := probe.NewProber(store, mgr, 7890, "127.0.0.1:9091", "ctrl-secret", 17891, logger)
+
+	startSrv := func(desktopMode bool) *httptest.Server {
+		env := config.EnvConfig{
+			DataDir:     dir,
+			ProxyPort:   7890,
+			WebPort:     9090,
+			BindAddr:    "127.0.0.1",
+			AdminToken:  "desktop-test-admin-token-1234",
+			DesktopMode: desktopMode,
+		}
+		srv, err := NewServer(context.Background(), store, mgr, prober, env, logger)
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen 127.0.0.1: %v", err)
+		}
+		ts := httptest.NewUnstartedServer(srv.Handler())
+		ts.Listener = ln
+		ts.Start()
+		t.Cleanup(ts.Close)
+		return ts
+	}
+
+	// 1. DesktopMode: false keeps /api/me requiring authentication.
+	nonDesktopTS := startSrv(false)
+	resp, err := http.Get(nonDesktopTS.URL + "/api/me")
+	if err != nil {
+		t.Fatalf("GET non-desktop /api/me: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when DesktopMode is false, got %d", resp.StatusCode)
+	}
+
+	// 2. DesktopMode: true on 127.0.0.1 auto-issues session cookie + CSRF token.
+	desktopTS := startSrv(true)
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatalf("cookiejar: %v", err)
+	}
+	client := &http.Client{Jar: jar}
+
+	meResp, err := client.Get(desktopTS.URL + "/api/me")
+	if err != nil {
+		t.Fatalf("GET desktop /api/me: %v", err)
+	}
+	var meBody struct {
+		Authenticated bool   `json:"authenticated"`
+		AuthType      string `json:"authType"`
+		DesktopMode   bool   `json:"desktopMode"`
+		CSRFToken     string `json:"csrfToken"`
+	}
+	if err := json.NewDecoder(meResp.Body).Decode(&meBody); err != nil {
+		t.Fatalf("decode /api/me: %v", err)
+	}
+	meResp.Body.Close()
+	if meResp.StatusCode != http.StatusOK || !meBody.Authenticated || !meBody.DesktopMode || meBody.AuthType != "desktop" || meBody.CSRFToken == "" {
+		t.Fatalf("unexpected desktop /api/me response: status=%d body=%+v", meResp.StatusCode, meBody)
+	}
+
+	// 3. Subsequent GET /api/status succeeds with the issued session cookie.
+	statusResp, err := client.Get(desktopTS.URL + "/api/status")
+	if err != nil {
+		t.Fatalf("GET /api/status: %v", err)
+	}
+	statusResp.Body.Close()
+	if statusResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /api/status in desktop mode, got %d", statusResp.StatusCode)
+	}
+
+	// 4. POST without X-CSRF-Token is still rejected with 403.
+	noCSRFResp, err := client.Post(desktopTS.URL+"/api/probe/latency", "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatalf("POST without CSRF: %v", err)
+	}
+	noCSRFResp.Body.Close()
+	if noCSRFResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 without CSRF token in desktop mode, got %d", noCSRFResp.StatusCode)
+	}
+
+	// 5. POST with X-CSRF-Token succeeds with 202 Accepted.
+	req, err := http.NewRequest(http.MethodPost, desktopTS.URL+"/api/probe/latency", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-CSRF-Token", meBody.CSRFToken)
+	csrfResp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("POST with CSRF: %v", err)
+	}
+	csrfResp.Body.Close()
+	if csrfResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 with CSRF token in desktop mode, got %d", csrfResp.StatusCode)
+	}
+}

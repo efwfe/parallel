@@ -1,6 +1,7 @@
 # Go build artifacts
 /bin/
-parallel
+/parallel
+/dist/
 *.exe
 *.test
 *.out

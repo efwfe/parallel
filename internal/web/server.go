@@ -100,6 +100,7 @@ type Server struct {
 	proxyPort    int
 	adminDigest  [32]byte
 	cookieSecure bool
+	desktopMode  bool
 	logger       *slog.Logger
 
 	sessMu   sync.Mutex
@@ -138,6 +139,7 @@ func NewServer(
 		proxyPort:    env.ProxyPort,
 		adminDigest:  sha256.Sum256([]byte(env.AdminToken)),
 		cookieSecure: env.CookieSecure,
+		desktopMode:  env.DesktopMode,
 		logger:       logger,
 		sessions:     make(map[string]sessionEntry),
 		apiLimiter:   newIPLimiter(10, 30),
@@ -148,7 +150,7 @@ func NewServer(
 	mux.HandleFunc("/api/health", s.handleHealth)
 	mux.HandleFunc("/api/login", s.handleLogin)
 	mux.HandleFunc("/api/logout", s.requireAuth(true, s.handleLogout))
-	mux.HandleFunc("/api/me", s.requireAuth(false, s.handleMe))
+	mux.HandleFunc("/api/me", s.handleMeRoute)
 	mux.HandleFunc("/api/status", s.requireAuth(false, s.handleStatus))
 	mux.HandleFunc("/api/nodes", s.requireAuth(false, s.handleNodes))
 	mux.HandleFunc("/api/nodes/toggle", s.requireAuth(true, s.handleToggleNode))
@@ -346,6 +348,77 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request, _ sessionE
 		SameSite: http.SameSiteStrictMode,
 	})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleMeRoute(w http.ResponseWriter, r *http.Request) {
+	if s.desktopMode && isLoopbackRequest(r) {
+		if r.Method != http.MethodGet {
+			writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		if cookie, err := r.Cookie(sessionCookieName); err == nil && cookie.Value != "" {
+			s.sessMu.Lock()
+			sess, ok := s.sessions[cookie.Value]
+			if ok && time.Now().After(sess.expiresAt) {
+				delete(s.sessions, cookie.Value)
+				ok = false
+			}
+			s.sessMu.Unlock()
+			if ok {
+				writeJSON(w, http.StatusOK, map[string]any{
+					"authenticated": true,
+					"authType":      "desktop",
+					"desktopMode":   true,
+					"csrfToken":     sess.csrfToken,
+				})
+				return
+			}
+		}
+
+		sessionID, err := config.GenerateRandomHex(32)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to create session")
+			return
+		}
+		csrfToken, err := config.GenerateRandomHex(24)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to create session")
+			return
+		}
+
+		now := time.Now()
+		s.sessMu.Lock()
+		for k, v := range s.sessions {
+			if now.After(v.expiresAt) {
+				delete(s.sessions, k)
+			}
+		}
+		s.sessions[sessionID] = sessionEntry{
+			expiresAt: now.Add(sessionTTL),
+			csrfToken: csrfToken,
+		}
+		s.sessMu.Unlock()
+
+		http.SetCookie(w, &http.Cookie{
+			Name:     sessionCookieName,
+			Value:    sessionID,
+			Path:     "/",
+			MaxAge:   int(sessionTTL.Seconds()),
+			HttpOnly: true,
+			Secure:   s.cookieSecure,
+			SameSite: http.SameSiteStrictMode,
+		})
+
+		writeJSON(w, http.StatusOK, map[string]any{
+			"authenticated": true,
+			"authType":      "desktop",
+			"desktopMode":   true,
+			"csrfToken":     csrfToken,
+		})
+		return
+	}
+
+	s.requireAuth(false, s.handleMe)(w, r)
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, sess sessionEntry) {
@@ -920,6 +993,11 @@ func clientIP(r *http.Request) string {
 		return r.RemoteAddr
 	}
 	return host
+}
+
+func isLoopbackRequest(r *http.Request) bool {
+	ip := net.ParseIP(strings.TrimSpace(clientIP(r)))
+	return ip != nil && ip.IsLoopback()
 }
 
 func maskSubscriptionURL(raw string) string {

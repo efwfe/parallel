@@ -9,156 +9,364 @@
 <body>
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
-  <section id="login-view" class="login-screen">
+  <section id="login-view" class="login-screen hidden">
     <div class="login-card">
-      <h1>Parallel 并行代理控制台</h1>
-      <p class="muted">单端口统一接入 · 流媒体自动解锁 · 多节点并行加速</p>
+      <div class="login-brand">
+        <div class="brand-mark" aria-hidden="true">
+          <span></span><span></span><span></span>
+        </div>
+        <div>
+          <h1>Parallel</h1>
+          <p class="muted small">单端口统一接入 · 流媒体自动解锁 · 多节点并行加速</p>
+        </div>
+      </div>
       <form id="login-form" class="stack">
         <label for="token-input">管理令牌 (ADMIN_TOKEN)</label>
         <input id="token-input" type="password" autocomplete="current-password" placeholder="输入管理令牌登录" required>
-        <button type="submit" class="btn btn-primary">登录控制台</button>
+        <button type="submit" class="btn btn-primary btn-block">登录控制台</button>
       </form>
     </div>
   </section>
 
-  <main id="app-view" class="container hidden">
-    <header class="topbar card">
-      <div class="topbar-left">
-        <h1>Parallel</h1>
-        <span id="engine-badge" class="badge badge-warn">检测中</span>
-        <span class="mono endpoint-chip" id="proxy-endpoint">代理入口: --:7890</span>
-      </div>
-      <div class="topbar-stats">
-        <div class="stat-pill">
-          <span class="stat-label">实时下行</span>
-          <span id="dl-rate" class="stat-val mono">0 B/s</span>
-        </div>
-        <div class="stat-pill">
-          <span class="stat-label">实时上行</span>
-          <span id="ul-rate" class="stat-val mono">0 B/s</span>
-        </div>
-        <div class="stat-pill">
-          <span class="stat-label">并行连接</span>
-          <span id="active-conns" class="stat-val mono">0</span>
-        </div>
-        <button id="logout-btn" type="button" class="btn btn-ghost">退出</button>
-      </div>
-    </header>
-
-    <section class="grid-two">
-      <article class="card">
-        <div class="card-header">
-          <h2>订阅管理与测速</h2>
-          <span id="sub-meta" class="muted small">尚未导入订阅</span>
-        </div>
-        <form id="import-form" class="stack">
-          <label for="sub-url">Clash 订阅链接</label>
-          <div class="row">
-            <input id="sub-url" type="url" placeholder="https://example.com/api/v1/client/subscribe?token=...">
-            <button type="submit" class="btn btn-primary">导入订阅</button>
+  <div id="app-view" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="sidebar-top">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <span></span><span></span><span></span>
           </div>
-          <details>
-            <summary class="muted small">或直接粘贴 Clash YAML / Base64 内容</summary>
-            <textarea id="sub-yaml" rows="4" placeholder="proxies:&#10;  - name: ..."></textarea>
-          </details>
-        </form>
-        <div class="action-bar">
-          <button id="refresh-sub-btn" type="button" class="btn btn-secondary">更新当前订阅</button>
-          <button id="probe-latency-btn" type="button" class="btn btn-secondary">测延迟</button>
-          <button id="probe-speed-btn" type="button" class="btn btn-accent">测带宽 + 流媒体解锁</button>
+          <div class="brand-text">
+            <span class="brand-name">Parallel</span>
+            <span class="brand-sub">Multi-Node Proxy</span>
+          </div>
         </div>
-      </article>
+        <div class="engine-status">
+          <span id="engine-dot" class="status-dot"></span>
+          <span id="engine-badge" class="badge badge-warn">检测中</span>
+        </div>
+      </div>
 
-      <article class="card">
-        <div class="card-header">
-          <h2>并行分流策略设置</h2>
-          <span class="muted small">保存后无感热重载</span>
+      <nav class="nav-list" aria-label="主导航">
+        <button type="button" class="nav-item active" data-tab="overview">
+          <span class="nav-dot"></span>
+          <span>实时总览</span>
+        </button>
+        <button type="button" class="nav-item" data-tab="nodes">
+          <span class="nav-dot"></span>
+          <span>节点与调度</span>
+          <span id="nav-node-count" class="nav-pill mono">0</span>
+        </button>
+        <button type="button" class="nav-item" data-tab="subscription">
+          <span class="nav-dot"></span>
+          <span>订阅管理</span>
+        </button>
+        <button type="button" class="nav-item" data-tab="settings">
+          <span class="nav-dot"></span>
+          <span>策略设置</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="mini-rates card-inset">
+          <div class="mini-rate-row">
+            <span class="muted small">下行</span>
+            <span id="mini-dl-rate" class="mono small rate-dl">0 B/s</span>
+          </div>
+          <div class="mini-rate-row">
+            <span class="muted small">上行</span>
+            <span id="mini-ul-rate" class="mono small rate-ul">0 B/s</span>
+          </div>
         </div>
-        <form id="settings-form" class="settings-grid">
-          <div class="field">
-            <label for="pref-region">优先地区（视频 / 流媒体）</label>
-            <select id="pref-region">
-              <option value="HK">香港 (HK)</option>
-              <option value="JP">日本 (JP)</option>
-              <option value="TW">台湾 (TW)</option>
-              <option value="SG">新加坡 (SG)</option>
-              <option value="US">美国 (US)</option>
-              <option value="AUTO">自动全局优选 (AUTO)</option>
+        <div class="endpoint-box">
+          <span class="muted tiny">代理端口入口</span>
+          <div class="endpoint-row">
+            <span id="proxy-endpoint" class="mono small">127.0.0.1:7890</span>
+            <button id="copy-proxy-btn" type="button" class="btn btn-ghost btn-xs">复制</button>
+          </div>
+        </div>
+        <button id="logout-btn" type="button" class="btn btn-ghost btn-block btn-sm">退出登录</button>
+      </div>
+    </aside>
+
+    <main class="workspace">
+      <!-- Tab 1: Overview -->
+      <section id="tab-overview" class="tab-panel active">
+        <header class="page-header">
+          <div>
+            <h1>运行总览</h1>
+            <p id="pool-summary" class="muted small">正在同步节点与流量状态...</p>
+          </div>
+          <div class="header-actions">
+            <button id="overview-latency-btn" type="button" class="btn btn-secondary btn-sm">测延迟</button>
+            <button id="overview-speed-btn" type="button" class="btn btn-accent btn-sm">测带宽 + 解锁</button>
+            <button id="rebalance-btn" type="button" class="btn btn-primary btn-sm">重新平衡</button>
+          </div>
+        </header>
+
+        <section class="card proxy-bar">
+          <div class="proxy-bar-info">
+            <span class="proxy-bar-label">HTTP / SOCKS5 混合代理</span>
+            <code id="proxy-url-code" class="mono">http://127.0.0.1:7890</code>
+          </div>
+          <div class="proxy-bar-actions">
+            <button id="copy-url-btn" type="button" class="btn btn-secondary btn-sm">复制地址</button>
+            <button id="copy-shell-btn" type="button" class="btn btn-ghost btn-sm">复制终端 Export 命令</button>
+          </div>
+        </section>
+
+        <section class="kpi-grid">
+          <article class="card kpi-card">
+            <div class="kpi-head">
+              <span class="kpi-label">实时下行速率</span>
+              <span id="dl-rate" class="kpi-value mono num rate-dl">0 B/s</span>
+            </div>
+            <div id="dl-sparkline" class="sparkline-wrap" aria-hidden="true"></div>
+            <div class="kpi-foot muted tiny">累计下行 <span id="dl-total" class="mono">0 B</span></div>
+          </article>
+
+          <article class="card kpi-card">
+            <div class="kpi-head">
+              <span class="kpi-label">实时上行速率</span>
+              <span id="ul-rate" class="kpi-value mono num rate-ul">0 B/s</span>
+            </div>
+            <div class="kpi-foot muted tiny">累计上行 <span id="ul-total" class="mono">0 B</span></div>
+          </article>
+
+          <article class="card kpi-card">
+            <div class="kpi-head">
+              <span class="kpi-label">活跃并行连接</span>
+              <span id="active-conns" class="kpi-value mono num">0</span>
+            </div>
+            <div class="kpi-foot muted tiny">单端口按场景自动分流</div>
+          </article>
+
+          <article class="card kpi-card">
+            <div class="kpi-head">
+              <span class="kpi-label">可用 / 总节点</span>
+              <span id="node-counts" class="kpi-value mono num">0/0</span>
+            </div>
+            <div class="kpi-foot muted tiny">优先地区 <span id="kpi-region" class="mono">HK</span></div>
+          </article>
+        </section>
+
+        <section class="pools-grid">
+          <article class="card pool-card" data-pool="video">
+            <div class="pool-head">
+              <div>
+                <h3>⚡ 视频高速并行</h3>
+                <span class="muted tiny">策略: consistent-hashing · 低抖动高带宽</span>
+              </div>
+              <div class="pool-badges">
+                <span id="pool-video-mode" class="badge badge-ok">自动优选</span>
+                <button type="button" class="btn btn-ghost btn-xs pool-reset-btn hidden" data-reset-pool="video">恢复自动</button>
+              </div>
+            </div>
+            <div id="pool-video-list" class="pool-chips"></div>
+          </article>
+
+          <article class="card pool-card" data-pool="streaming">
+            <div class="pool-head">
+              <div>
+                <h3>🎬 流媒体解锁</h3>
+                <span class="muted tiny">策略: url-test · Netflix / Disney+</span>
+              </div>
+              <div class="pool-badges">
+                <span id="pool-streaming-mode" class="badge badge-ok">自动优选</span>
+                <button type="button" class="btn btn-ghost btn-xs pool-reset-btn hidden" data-reset-pool="streaming">恢复自动</button>
+              </div>
+            </div>
+            <div id="pool-streaming-list" class="pool-chips"></div>
+          </article>
+
+          <article class="card pool-card" data-pool="general">
+            <div class="pool-head">
+              <div>
+                <h3>🌐 日常粘性并行</h3>
+                <span class="muted tiny">策略: consistent-hashing · 浏览与下载</span>
+              </div>
+              <div class="pool-badges">
+                <span id="pool-general-mode" class="badge badge-ok">自动优选</span>
+                <button type="button" class="btn btn-ghost btn-xs pool-reset-btn hidden" data-reset-pool="general">恢复自动</button>
+              </div>
+            </div>
+            <div id="pool-general-list" class="pool-chips"></div>
+          </article>
+        </section>
+
+        <section class="card">
+          <div class="card-header">
+            <h2>实时并行流量分布</h2>
+            <span id="traffic-meta" class="muted small">每秒刷新活跃连接权重</span>
+          </div>
+          <div id="traffic-bars" class="traffic-bars"></div>
+        </section>
+      </section>
+
+      <!-- Tab 2: Nodes & Scheduling -->
+      <section id="tab-nodes" class="tab-panel hidden">
+        <header class="page-header">
+          <div>
+            <h1>节点与并行池调度 (<span id="nodes-header-count" class="mono">0/0</span>)</h1>
+            <p class="muted small">点击节点池标签可将节点固定到指定并行池，或禁用不稳定节点</p>
+          </div>
+          <div class="header-actions">
+            <button id="probe-latency-btn" type="button" class="btn btn-secondary btn-sm">测延迟</button>
+            <button id="probe-speed-btn" type="button" class="btn btn-accent btn-sm">测带宽 + 流媒体解锁</button>
+          </div>
+        </header>
+
+        <section class="card toolbar-card">
+          <div class="toolbar-row">
+            <input id="node-search" type="search" class="search-input" placeholder="搜索节点名称、协议或服务器..." aria-label="搜索节点">
+            <select id="filter-status" aria-label="按状态筛选">
+              <option value="ALL">全部状态</option>
+              <option value="HEALTHY">仅可用</option>
+              <option value="POOLS">仅并行池内</option>
+              <option value="DISABLED">仅已禁用</option>
+            </select>
+            <select id="node-sort" aria-label="排序方式">
+              <option value="default">综合排序</option>
+              <option value="latency">延迟最低</option>
+              <option value="jitter">抖动最低</option>
+              <option value="speed">带宽最高</option>
             </select>
           </div>
-          <div class="field">
-            <label for="video-pool-size">视频并行池节点数 (1-20)</label>
-            <input id="video-pool-size" type="number" min="1" max="20" value="4">
+          <div id="region-pills" class="pill-group" role="group" aria-label="按地区筛选">
+            <button type="button" class="filter-pill active" data-region="ALL">全部地区</button>
+            <button type="button" class="filter-pill" data-region="HK">HK</button>
+            <button type="button" class="filter-pill" data-region="JP">JP</button>
+            <button type="button" class="filter-pill" data-region="TW">TW</button>
+            <button type="button" class="filter-pill" data-region="SG">SG</button>
+            <button type="button" class="filter-pill" data-region="US">US</button>
+            <button type="button" class="filter-pill" data-region="OTHER">OTHER</button>
           </div>
-          <div class="field">
-            <label for="general-pool-size">日常粘性并行池节点数 (1-30)</label>
-            <input id="general-pool-size" type="number" min="1" max="30" value="6">
-          </div>
-          <div class="field">
-            <label for="auto-refresh-hours">自动更新订阅间隔 (小时，0 关闭)</label>
-            <input id="auto-refresh-hours" type="number" min="0" max="720" value="12">
-          </div>
-          <div class="field">
-            <label for="proxy-user">代理账号（可选，留空免密）</label>
-            <input id="proxy-user" type="text" autocomplete="off" placeholder="留空表示局域网免密">
-          </div>
-          <div class="field">
-            <label for="proxy-pass">代理密码（可选）</label>
-            <input id="proxy-pass" type="password" autocomplete="new-password" placeholder="设置或修改代理密码">
-          </div>
-          <div class="field-full">
-            <button type="submit" class="btn btn-primary">保存并热更新规则</button>
-          </div>
-        </form>
-      </article>
-    </section>
+        </section>
 
-    <section class="card">
-      <div class="card-header">
-        <h2>实时并行流量分布</h2>
-        <span id="pool-summary" class="muted small">等待连接...</span>
-      </div>
-      <div id="traffic-bars" class="traffic-bars"></div>
-    </section>
+        <section class="card table-card">
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>节点名称</th>
+                  <th>地区</th>
+                  <th>并行池 / 固定调度</th>
+                  <th>延迟 / 抖动</th>
+                  <th>带宽</th>
+                  <th>解锁</th>
+                  <th>状态</th>
+                </tr>
+              </thead>
+              <tbody id="nodes-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+      </section>
 
-    <section class="card">
-      <div class="card-header">
-        <h2>节点列表 (<span id="node-counts">0/0</span>)</h2>
-        <div class="row compact">
-          <select id="filter-region" aria-label="按地区筛选">
-            <option value="ALL">全部地区</option>
-            <option value="HK">HK</option>
-            <option value="JP">JP</option>
-            <option value="TW">TW</option>
-            <option value="SG">SG</option>
-            <option value="US">US</option>
-            <option value="OTHER">OTHER</option>
-          </select>
-          <select id="filter-status" aria-label="按状态筛选">
-            <option value="ALL">全部状态</option>
-            <option value="HEALTHY">仅可用</option>
-            <option value="POOLS">仅并行池内</option>
-          </select>
-        </div>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>节点名称</th>
-              <th>地区</th>
-              <th>并行池</th>
-              <th>延迟</th>
-              <th>带宽</th>
-              <th>解锁</th>
-              <th>状态</th>
-            </tr>
-          </thead>
-          <tbody id="nodes-tbody"></tbody>
-        </table>
-      </div>
-    </section>
-  </main>
+      <!-- Tab 3: Subscription -->
+      <section id="tab-subscription" class="tab-panel hidden">
+        <header class="page-header">
+          <div>
+            <h1>订阅管理与探测</h1>
+            <p id="sub-meta" class="muted small">尚未导入订阅</p>
+          </div>
+          <div class="header-actions">
+            <button id="refresh-sub-btn" type="button" class="btn btn-secondary btn-sm">更新当前订阅</button>
+            <button id="sub-latency-btn" type="button" class="btn btn-secondary btn-sm">测延迟</button>
+            <button id="sub-speed-btn" type="button" class="btn btn-accent btn-sm">测带宽 + 解锁</button>
+          </div>
+        </header>
+
+        <section class="card">
+          <div class="card-header">
+            <h2>流量配额与订阅状态</h2>
+            <span id="sub-expire-text" class="muted small">--</span>
+          </div>
+          <div class="quota-wrap">
+            <div class="quota-stats">
+              <span id="sub-quota-text" class="mono small">尚未获取到流量配额信息</span>
+              <span id="sub-updated-text" class="muted small">--</span>
+            </div>
+            <div class="bar-track quota-track">
+              <div id="sub-quota-fill" class="bar-fill" style="width: 0%"></div>
+            </div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-header">
+            <h2>导入 Clash 订阅</h2>
+            <div class="segmented" role="tablist">
+              <button type="button" class="seg-btn active" data-import-mode="url">订阅链接</button>
+              <button type="button" class="seg-btn" data-import-mode="yaml">粘贴 YAML / Base64</button>
+            </div>
+          </div>
+          <form id="import-form" class="stack">
+            <div id="import-url-pane" class="stack">
+              <label for="sub-url">Clash 订阅链接 (URL)</label>
+              <input id="sub-url" type="url" placeholder="https://example.com/api/v1/client/subscribe?token=...">
+            </div>
+            <div id="import-yaml-pane" class="stack hidden">
+              <label for="sub-yaml">Clash YAML 或 Base64 节点内容</label>
+              <textarea id="sub-yaml" rows="7" placeholder="proxies:&#10;  - name: ..."></textarea>
+            </div>
+            <div class="action-bar">
+              <button type="submit" class="btn btn-primary">导入并应用配置</button>
+            </div>
+          </form>
+        </section>
+      </section>
+
+      <!-- Tab 4: Settings -->
+      <section id="tab-settings" class="tab-panel hidden">
+        <header class="page-header">
+          <div>
+            <h1>并行分流策略设置</h1>
+            <p class="muted small">修改后自动重新计算三池并发并热重载 mihomo 内核</p>
+          </div>
+        </header>
+
+        <section class="card">
+          <form id="settings-form" class="settings-grid">
+            <div class="field">
+              <label for="pref-region">优先地区（视频 / 流媒体）</label>
+              <select id="pref-region">
+                <option value="HK">香港 (HK)</option>
+                <option value="JP">日本 (JP)</option>
+                <option value="TW">台湾 (TW)</option>
+                <option value="SG">新加坡 (SG)</option>
+                <option value="US">美国 (US)</option>
+                <option value="AUTO">自动全局优选 (AUTO)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="video-pool-size">视频并行池节点数 (1-20)</label>
+              <input id="video-pool-size" type="number" min="1" max="20" value="4">
+            </div>
+            <div class="field">
+              <label for="general-pool-size">日常粘性并行池节点数 (1-30)</label>
+              <input id="general-pool-size" type="number" min="1" max="30" value="6">
+            </div>
+            <div class="field">
+              <label for="auto-refresh-hours">自动更新订阅间隔 (小时，0 关闭)</label>
+              <input id="auto-refresh-hours" type="number" min="0" max="720" value="12">
+            </div>
+            <div class="field">
+              <label for="proxy-user">代理账号（可选，留空免密）</label>
+              <input id="proxy-user" type="text" autocomplete="off" placeholder="留空表示局域网免密">
+            </div>
+            <div class="field">
+              <label for="proxy-pass">代理密码（可选）</label>
+              <input id="proxy-pass" type="password" autocomplete="new-password" placeholder="设置或修改代理密码">
+            </div>
+            <div class="field-full action-bar">
+              <button type="submit" class="btn btn-primary">保存并热更新规则</button>
+              <button id="reset-all-overrides-btn" type="button" class="btn btn-ghost">清除所有手动固定池</button>
+            </div>
+          </form>
+        </section>
+      </section>
+    </main>
+  </div>
 
   <script src="/app.js"></script>
 </body>

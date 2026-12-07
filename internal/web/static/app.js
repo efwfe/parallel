@@ -4,7 +4,12 @@
   let csrfToken = "";
   let pollTimer = null;
   let allNodes = [];
+  let lastStatus = null;
   let settingsLoaded = false;
+  let activeRegionFilter = "ALL";
+  let currentProxyAddress = "";
+  const dlHistory = [];
+  const maxSparkSamples = 24;
 
   const loginView = document.getElementById("login-view");
   const appView = document.getElementById("app-view");
@@ -14,19 +19,68 @@
   const tokenInput = document.getElementById("token-input");
   const logoutBtn = document.getElementById("logout-btn");
 
+  const engineDot = document.getElementById("engine-dot");
   const engineBadge = document.getElementById("engine-badge");
-  const proxyEndpoint = document.getElementById("proxy-endpoint");
+  const navNodeCountEl = document.getElementById("nav-node-count");
+  const miniDlRateEl = document.getElementById("mini-dl-rate");
+  const miniUlRateEl = document.getElementById("mini-ul-rate");
+  const proxyEndpointEl = document.getElementById("proxy-endpoint");
+  const copyProxyBtn = document.getElementById("copy-proxy-btn");
+
+  const proxyUrlCode = document.getElementById("proxy-url-code");
+  const copyUrlBtn = document.getElementById("copy-url-btn");
+  const copyShellBtn = document.getElementById("copy-shell-btn");
+
   const dlRateEl = document.getElementById("dl-rate");
   const ulRateEl = document.getElementById("ul-rate");
+  const dlTotalEl = document.getElementById("dl-total");
+  const ulTotalEl = document.getElementById("ul-total");
+  const dlSparklineEl = document.getElementById("dl-sparkline");
   const activeConnsEl = document.getElementById("active-conns");
+  const nodeCountsEl = document.getElementById("node-counts");
+  const kpiRegionEl = document.getElementById("kpi-region");
+  const poolSummaryEl = document.getElementById("pool-summary");
+  const trafficBarsEl = document.getElementById("traffic-bars");
+
+  const poolVideoModeEl = document.getElementById("pool-video-mode");
+  const poolStreamingModeEl = document.getElementById("pool-streaming-mode");
+  const poolGeneralModeEl = document.getElementById("pool-general-mode");
+  const poolVideoListEl = document.getElementById("pool-video-list");
+  const poolStreamingListEl = document.getElementById("pool-streaming-list");
+  const poolGeneralListEl = document.getElementById("pool-general-list");
+  const poolResetButtons = document.querySelectorAll(".pool-reset-btn");
+
+  const nodesHeaderCountEl = document.getElementById("nodes-header-count");
+  const nodeSearchEl = document.getElementById("node-search");
+  const filterStatusEl = document.getElementById("filter-status");
+  const nodeSortEl = document.getElementById("node-sort");
+  const regionPills = document.querySelectorAll("#region-pills .filter-pill");
+  const nodesTbody = document.getElementById("nodes-tbody");
 
   const subMetaEl = document.getElementById("sub-meta");
+  const subQuotaTextEl = document.getElementById("sub-quota-text");
+  const subQuotaFillEl = document.getElementById("sub-quota-fill");
+  const subExpireTextEl = document.getElementById("sub-expire-text");
+  const subUpdatedTextEl = document.getElementById("sub-updated-text");
   const importForm = document.getElementById("import-form");
   const subUrlInput = document.getElementById("sub-url");
   const subYamlInput = document.getElementById("sub-yaml");
+  const importUrlPane = document.getElementById("import-url-pane");
+  const importYamlPane = document.getElementById("import-yaml-pane");
+  const importModeBtns = document.querySelectorAll("[data-import-mode]");
   const refreshSubBtn = document.getElementById("refresh-sub-btn");
-  const probeLatencyBtn = document.getElementById("probe-latency-btn");
-  const probeSpeedBtn = document.getElementById("probe-speed-btn");
+
+  const latencyButtons = [
+    document.getElementById("overview-latency-btn"),
+    document.getElementById("probe-latency-btn"),
+    document.getElementById("sub-latency-btn")
+  ];
+  const speedButtons = [
+    document.getElementById("overview-speed-btn"),
+    document.getElementById("probe-speed-btn"),
+    document.getElementById("sub-speed-btn")
+  ];
+  const rebalanceBtn = document.getElementById("rebalance-btn");
 
   const settingsForm = document.getElementById("settings-form");
   const prefRegionInput = document.getElementById("pref-region");
@@ -35,13 +89,10 @@
   const autoRefreshHoursInput = document.getElementById("auto-refresh-hours");
   const proxyUserInput = document.getElementById("proxy-user");
   const proxyPassInput = document.getElementById("proxy-pass");
+  const resetAllOverridesBtn = document.getElementById("reset-all-overrides-btn");
 
-  const poolSummaryEl = document.getElementById("pool-summary");
-  const trafficBarsEl = document.getElementById("traffic-bars");
-  const nodeCountsEl = document.getElementById("node-counts");
-  const filterRegionEl = document.getElementById("filter-region");
-  const filterStatusEl = document.getElementById("filter-status");
-  const nodesTbody = document.getElementById("nodes-tbody");
+  const navItems = document.querySelectorAll(".nav-item[data-tab]");
+  const tabPanels = document.querySelectorAll(".tab-panel");
 
   let toastTimer = null;
   function showToast(msg, isError) {
@@ -77,7 +128,7 @@
     } catch (_) {
       data = {};
     }
-    if (resp.status === 401 && path !== "/api/login") {
+    if (resp.status === 401 && path !== "/api/login" && path !== "/api/me") {
       setLoggedOut();
       throw new Error(data.error || "请先登录");
     }
@@ -99,9 +150,58 @@
     return val.toFixed(idx === 0 ? 0 : 1) + " " + units[idx];
   }
 
-  function setLoggedIn(csrf) {
+  function formatDate(isoOrUnix) {
+    if (!isoOrUnix) return "--";
+    const d = typeof isoOrUnix === "number" ? new Date(isoOrUnix * 1000) : new Date(isoOrUnix);
+    if (Number.isNaN(d.getTime()) || d.getTime() <= 0) return "--";
+    return d.toLocaleDateString("zh-CN") + " " + d.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
+  }
+
+  function switchTab(tabName) {
+    navItems.forEach(function (btn) {
+      btn.classList.toggle("active", btn.getAttribute("data-tab") === tabName);
+    });
+    tabPanels.forEach(function (panel) {
+      const match = panel.id === "tab-" + tabName;
+      panel.classList.toggle("hidden", !match);
+      panel.classList.toggle("active", match);
+    });
+  }
+
+  async function copyText(text, label) {
+    if (!text) return;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        showToast("已复制" + label + ": " + text, false);
+        return;
+      }
+    } catch (_) {
+      // Fallback below
+    }
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand("copy");
+      showToast("已复制" + label, false);
+    } catch (_) {
+      showToast("复制失败，请手动复制", true);
+    }
+    document.body.removeChild(ta);
+  }
+
+  function setLoggedIn(csrf, isDesktopMode) {
     csrfToken = csrf;
     settingsLoaded = false;
+    if (isDesktopMode) {
+      logoutBtn.classList.add("hidden");
+    } else {
+      logoutBtn.classList.remove("hidden");
+    }
     loginView.classList.add("hidden");
     appView.classList.remove("hidden");
     refreshAll();
@@ -124,7 +224,7 @@
     try {
       const me = await api("/api/me");
       if (me && me.authenticated) {
-        setLoggedIn(me.csrfToken || "");
+        setLoggedIn(me.csrfToken || "", Boolean(me.desktopMode));
         return;
       }
     } catch (_) {
@@ -139,86 +239,204 @@
         api("/api/status"),
         api("/api/nodes")
       ]);
-      renderStatus(status);
+      lastStatus = status;
       allNodes = Array.isArray(nodesResp.nodes) ? nodesResp.nodes : [];
+      renderStatus(status);
       renderNodes();
     } catch (err) {
       showToast(err.message, true);
     }
   }
 
-  function renderStatus(st) {
-    proxyEndpoint.textContent = "代理入口: " + window.location.hostname + ":" + st.proxyPort;
-    dlRateEl.textContent = formatBytes(st.traffic.downloadRateBps) + "/s";
-    ulRateEl.textContent = formatBytes(st.traffic.uploadRateBps) + "/s";
-    activeConnsEl.textContent = String(st.traffic.activeConns || 0);
-    nodeCountsEl.textContent = (st.healthyCount || 0) + "/" + (st.nodeCount || 0);
+  function renderSparkline(values) {
+    const svgNS = "http://www.w3.org/2000/svg";
+    const width = 220;
+    const height = 28;
+    const svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute("viewBox", "0 0 " + width + " " + height);
+    svg.setAttribute("preserveAspectRatio", "none");
 
+    const pts = values.length > 1 ? values : [0, 0];
+    let maxVal = 1024;
+    pts.forEach(function (v) {
+      if (v > maxVal) maxVal = v;
+    });
+
+    const stepX = width / Math.max(1, pts.length - 1);
+    const coords = pts.map(function (v, idx) {
+      const x = (idx * stepX).toFixed(1);
+      const y = (height - 3 - Math.min(1, v / maxVal) * (height - 6)).toFixed(1);
+      return x + "," + y;
+    });
+
+    const area = document.createElementNS(svgNS, "polygon");
+    area.setAttribute("points", "0," + height + " " + coords.join(" ") + " " + width + "," + height);
+    area.setAttribute("fill", "rgba(56, 189, 248, 0.16)");
+
+    const line = document.createElementNS(svgNS, "polyline");
+    line.setAttribute("points", coords.join(" "));
+    line.setAttribute("fill", "none");
+    line.setAttribute("stroke", "#38bdf8");
+    line.setAttribute("stroke-width", "1.8");
+    line.setAttribute("stroke-linejoin", "round");
+
+    svg.appendChild(area);
+    svg.appendChild(line);
+    dlSparklineEl.replaceChildren(svg);
+  }
+
+  function renderPoolBox(listEl, modeEl, poolKey, nodes, pinnedList) {
+    const isPinned = Array.isArray(pinnedList) && pinnedList.length > 0;
+    modeEl.textContent = isPinned ? "手动固定" : "自动优选";
+    modeEl.className = "badge " + (isPinned ? "badge-pool" : "badge-ok");
+
+    poolResetButtons.forEach(function (btn) {
+      if (btn.getAttribute("data-reset-pool") === poolKey) {
+        btn.classList.toggle("hidden", !isPinned);
+      }
+    });
+
+    if (!Array.isArray(nodes) || !nodes.length) {
+      const empty = document.createElement("span");
+      empty.className = "muted tiny";
+      empty.textContent = "暂无活跃节点";
+      listEl.replaceChildren(empty);
+      return;
+    }
+
+    const chips = nodes.map(function (name) {
+      const chip = document.createElement("span");
+      chip.className = "node-chip mono";
+      chip.textContent = name;
+      return chip;
+    });
+    listEl.replaceChildren.apply(listEl, chips);
+  }
+
+  function renderStatus(st) {
+    const host = window.location.hostname || "127.0.0.1";
+    currentProxyAddress = host + ":" + st.proxyPort;
+    proxyEndpointEl.textContent = currentProxyAddress;
+    proxyUrlCode.textContent = "http://" + currentProxyAddress;
+
+    const dlText = formatBytes(st.traffic.downloadRateBps) + "/s";
+    const ulText = formatBytes(st.traffic.uploadRateBps) + "/s";
+    dlRateEl.textContent = dlText;
+    ulRateEl.textContent = ulText;
+    miniDlRateEl.textContent = dlText;
+    miniUlRateEl.textContent = ulText;
+    dlTotalEl.textContent = formatBytes(st.traffic.downloadTotal);
+    ulTotalEl.textContent = formatBytes(st.traffic.uploadTotal);
+    activeConnsEl.textContent = String(st.traffic.activeConns || 0);
+
+    const countsStr = (st.healthyCount || 0) + "/" + (st.nodeCount || 0);
+    nodeCountsEl.textContent = countsStr;
+    nodesHeaderCountEl.textContent = countsStr;
+    navNodeCountEl.textContent = String(st.healthyCount || 0);
+
+    dlHistory.push(Number(st.traffic.downloadRateBps || 0));
+    if (dlHistory.length > maxSparkSamples) {
+      dlHistory.shift();
+    }
+    renderSparkline(dlHistory);
+
+    engineDot.classList.remove("online", "offline");
     engineBadge.classList.remove("badge-ok", "badge-danger", "badge-warn");
     if (st.mihomoRunning) {
+      engineDot.classList.add("online");
       engineBadge.textContent = "内核运行中";
       engineBadge.classList.add("badge-ok");
     } else {
+      engineDot.classList.add("offline");
       engineBadge.textContent = "内核未就绪";
       engineBadge.classList.add("badge-danger");
     }
 
-    probeLatencyBtn.disabled = Boolean(st.latencyTesting);
-    probeLatencyBtn.textContent = st.latencyTesting ? "延迟检测中..." : "测延迟";
-    probeSpeedBtn.disabled = Boolean(st.speedTesting);
-    probeSpeedBtn.textContent = st.speedTesting ? "测速与解锁检测中..." : "测带宽 + 流媒体解锁";
+    latencyButtons.forEach(function (btn) {
+      if (!btn) return;
+      btn.disabled = Boolean(st.latencyTesting);
+      btn.textContent = st.latencyTesting ? "延迟检测中..." : "测延迟";
+    });
+    speedButtons.forEach(function (btn) {
+      if (!btn) return;
+      btn.disabled = Boolean(st.speedTesting);
+      btn.textContent = st.speedTesting ? "测速中..." : (btn.id === "probe-speed-btn" ? "测带宽 + 流媒体解锁" : "测带宽 + 解锁");
+    });
     refreshSubBtn.disabled = !st.subscription.hasUrl;
 
     if (st.subscription.updatedAt && st.nodeCount > 0) {
       const used = (st.subscription.upload || 0) + (st.subscription.download || 0);
-      let metaText = "节点数: " + st.nodeCount;
-      if (st.subscription.total > 0) {
-        metaText += " · 已用 " + formatBytes(used) + " / " + formatBytes(st.subscription.total);
-      }
+      const total = st.subscription.total || 0;
+      let metaText = "共 " + st.nodeCount + " 节点";
       if (st.subscription.maskedUrl) {
         metaText += " · " + st.subscription.maskedUrl;
       }
       subMetaEl.textContent = metaText;
+      if (total > 0) {
+        const pct = Math.max(0, Math.min(100, Math.round((used / total) * 100)));
+        subQuotaTextEl.textContent = "已用 " + formatBytes(used) + " / " + formatBytes(total) + " (" + pct + "%)";
+        subQuotaFillEl.style.width = pct + "%";
+      } else {
+        subQuotaTextEl.textContent = "累计流量 " + formatBytes(used);
+        subQuotaFillEl.style.width = "0%";
+      }
+      subExpireTextEl.textContent = st.subscription.expire > 0 ? "到期: " + formatDate(st.subscription.expire) : "无到期限制";
+      subUpdatedTextEl.textContent = "更新于 " + formatDate(st.subscription.updatedAt);
     } else {
       subMetaEl.textContent = "尚未导入订阅";
+      subQuotaTextEl.textContent = "尚未获取到流量配额信息";
+      subQuotaFillEl.style.width = "0%";
+      subExpireTextEl.textContent = "--";
+      subUpdatedTextEl.textContent = "--";
     }
 
-    if (!settingsLoaded && st.settings) {
-      prefRegionInput.value = st.settings.preferredRegion || "HK";
-      videoPoolSizeInput.value = String(st.settings.videoPoolSize || 4);
-      generalPoolSizeInput.value = String(st.settings.generalPoolSize || 6);
-      autoRefreshHoursInput.value = String(st.settings.autoRefreshHours ?? 12);
-      proxyUserInput.value = st.settings.proxyUser || "";
-      proxyPassInput.value = "";
-      proxyPassInput.placeholder = st.settings.proxyPassSet ? "已设置密码（留空保持不变）" : "设置或修改代理密码";
-      settingsLoaded = true;
+    if (st.settings) {
+      kpiRegionEl.textContent = st.settings.preferredRegion || "HK";
+      if (!settingsLoaded) {
+        prefRegionInput.value = st.settings.preferredRegion || "HK";
+        videoPoolSizeInput.value = String(st.settings.videoPoolSize || 4);
+        generalPoolSizeInput.value = String(st.settings.generalPoolSize || 6);
+        autoRefreshHoursInput.value = String(st.settings.autoRefreshHours ?? 12);
+        proxyUserInput.value = st.settings.proxyUser || "";
+        proxyPassInput.value = "";
+        proxyPassInput.placeholder = st.settings.proxyPassSet ? "已设置密码（留空保持不变）" : "设置或修改代理密码";
+        settingsLoaded = true;
+      }
     }
 
-    const vLen = (st.pools && st.pools.videoPool ? st.pools.videoPool.length : 0);
-    const sLen = (st.pools && st.pools.streamingPool ? st.pools.streamingPool.length : 0);
-    const gLen = (st.pools && st.pools.generalPool ? st.pools.generalPool.length : 0);
-    poolSummaryEl.textContent = "视频并行池 " + vLen + " 节点 · 流媒体池 " + sLen + " 节点 · 日常粘性池 " + gLen + " 节点";
+    const pools = st.pools || {};
+    const overrides = st.poolOverrides || {};
+    const vList = pools.videoPool || [];
+    const sList = pools.streamingPool || [];
+    const gList = pools.generalPool || [];
+
+    poolSummaryEl.textContent = "视频池 " + vList.length + " 节点 · 流媒体池 " + sList.length + " 节点 · 日常粘性池 " + gList.length + " 节点";
+    renderPoolBox(poolVideoListEl, poolVideoModeEl, "video", vList, overrides.video);
+    renderPoolBox(poolStreamingListEl, poolStreamingModeEl, "streaming", sList, overrides.streaming);
+    renderPoolBox(poolGeneralListEl, poolGeneralModeEl, "general", gList, overrides.general);
 
     renderTrafficBars(st.traffic.nodeStats || []);
   }
 
   function renderTrafficBars(stats) {
-    const items = [];
     if (!stats.length) {
       const empty = document.createElement("div");
       empty.className = "muted small";
-      empty.textContent = "当前无活跃连接，设备配置代理 " + window.location.hostname + " 后即可看到并行分发流量。";
+      empty.textContent = "当前无活跃连接，将系统或浏览器代理设为 " + (currentProxyAddress || "127.0.0.1:7890") + " 后即可实时查看并行分布。";
       trafficBarsEl.replaceChildren(empty);
       return;
     }
 
     let maxVal = 1;
+    let totalDL = 0;
     stats.forEach(function (item) {
-      const score = (item.activeConns || 0) * 100000 + (item.downloadBytes || 0);
+      const dl = item.downloadBytes || 0;
+      totalDL += dl;
+      const score = (item.activeConns || 0) * 100000 + dl;
       if (score > maxVal) maxVal = score;
     });
 
-    stats.slice(0, 10).forEach(function (item) {
+    const items = stats.slice(0, 12).map(function (item) {
       const row = document.createElement("div");
       row.className = "traffic-row";
 
@@ -235,28 +453,119 @@
       fill.style.width = pct + "%";
       track.appendChild(fill);
 
+      const share = totalDL > 0 ? Math.round(((item.downloadBytes || 0) / totalDL) * 100) : 0;
       const meta = document.createElement("div");
-      meta.className = "mono small muted";
-      meta.textContent = item.activeConns + " 连接 · " + formatBytes(item.downloadBytes);
+      meta.className = "mono tiny muted";
+      meta.textContent = item.activeConns + " 连接 · " + formatBytes(item.downloadBytes) + " (" + share + "%)";
 
       row.appendChild(nameEl);
       row.appendChild(track);
       row.appendChild(meta);
-      items.push(row);
+      return row;
     });
     trafficBarsEl.replaceChildren.apply(trafficBarsEl, items);
   }
 
+  function makeBadge(text, cls) {
+    const span = document.createElement("span");
+    span.className = "badge " + cls;
+    span.textContent = text;
+    return span;
+  }
+
+  function makePoolButton(label, poolKey, active, pinned, nodeName) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "pool-btn";
+    if (pinned) {
+      btn.classList.add("pinned");
+      btn.title = "已手动固定到该池，点击取消固定";
+    } else if (active) {
+      btn.classList.add("active");
+      btn.title = "当前自动入选该池，点击手动固定";
+    } else {
+      btn.title = "点击手动固定到该池";
+    }
+    btn.textContent = pinned ? label + "★" : label;
+    btn.addEventListener("click", function () {
+      togglePoolPin(poolKey, nodeName);
+    });
+    return btn;
+  }
+
+  async function togglePoolPin(poolKey, nodeName) {
+    const currentOverrides = (lastStatus && lastStatus.poolOverrides) || {};
+    const existing = Array.isArray(currentOverrides[poolKey]) ? currentOverrides[poolKey].slice() : [];
+    const idx = existing.indexOf(nodeName);
+    let nextList;
+    if (idx >= 0) {
+      existing.splice(idx, 1);
+      nextList = existing;
+    } else {
+      if (!existing.length && lastStatus && lastStatus.pools) {
+        const poolField = poolKey + "Pool";
+        const activeList = Array.isArray(lastStatus.pools[poolField]) ? lastStatus.pools[poolField] : [];
+        nextList = activeList.indexOf(nodeName) >= 0 ? activeList.slice() : activeList.concat([nodeName]);
+      } else {
+        existing.push(nodeName);
+        nextList = existing;
+      }
+    }
+
+    const body = {};
+    body[poolKey] = nextList;
+    try {
+      await api("/api/schedule/pools", {
+        method: "POST",
+        body: JSON.stringify(body)
+      });
+      showToast(idx >= 0 ? "已从手动固定池移除: " + nodeName : "已固定节点到并行池: " + nodeName, false);
+      await refreshAll();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
   function renderNodes() {
-    const regionFilter = filterRegionEl.value;
+    const query = nodeSearchEl.value.trim().toLowerCase();
     const statusFilter = filterStatusEl.value;
+    const sortBy = nodeSortEl.value;
+    const overrides = (lastStatus && lastStatus.poolOverrides) || {};
+    const pinSets = {
+      video: new Set(overrides.video || []),
+      streaming: new Set(overrides.streaming || []),
+      general: new Set(overrides.general || [])
+    };
 
     const filtered = allNodes.filter(function (n) {
-      if (regionFilter !== "ALL" && n.region !== regionFilter) return false;
+      if (activeRegionFilter !== "ALL" && n.region !== activeRegionFilter) return false;
       if (statusFilter === "HEALTHY" && (n.disabled || n.latencyMs <= 0)) return false;
       if (statusFilter === "POOLS" && !n.inVideoPool && !n.inStreamingPool && !n.inGeneralPool) return false;
+      if (statusFilter === "DISABLED" && !n.disabled) return false;
+      if (query) {
+        const hay = ((n.name || "") + " " + (n.type || "") + " " + (n.server || "")).toLowerCase();
+        if (hay.indexOf(query) === -1) return false;
+      }
       return true;
     });
+
+    if (sortBy === "latency") {
+      filtered.sort(function (a, b) {
+        const al = a.latencyMs > 0 ? a.latencyMs : 999999;
+        const bl = b.latencyMs > 0 ? b.latencyMs : 999999;
+        return al - bl;
+      });
+    } else if (sortBy === "jitter") {
+      filtered.sort(function (a, b) {
+        const aj = a.latencyMs > 0 ? (a.latencyJitterMs || 0) : 999999;
+        const bj = b.latencyMs > 0 ? (b.latencyJitterMs || 0) : 999999;
+        return aj - bj;
+      });
+    } else if (sortBy === "speed") {
+      filtered.sort(function (a, b) {
+        return (b.speedMbps || 0) - (a.speedMbps || 0);
+      });
+    }
 
     if (!filtered.length) {
       const tr = document.createElement("tr");
@@ -273,56 +582,87 @@
       const tr = document.createElement("tr");
 
       const nameTd = document.createElement("td");
-      nameTd.textContent = n.name + " (" + n.type + ")";
+      const nameWrap = document.createElement("div");
+      nameWrap.className = "node-name-cell";
+      const titleSpan = document.createElement("span");
+      titleSpan.textContent = n.name;
+      const subSpan = document.createElement("span");
+      subSpan.className = "node-sub mono";
+      subSpan.textContent = (n.type || "unknown") + (n.server ? " · " + n.server : "");
+      nameWrap.appendChild(titleSpan);
+      nameWrap.appendChild(subSpan);
+      nameTd.appendChild(nameWrap);
 
       const regionTd = document.createElement("td");
-      regionTd.className = "mono";
-      regionTd.textContent = n.region;
+      regionTd.appendChild(makeBadge(n.region || "OTHER", "badge-pool"));
 
       const poolsTd = document.createElement("td");
-      if (n.inVideoPool) poolsTd.appendChild(makeBadge("视频", "badge-pool"));
-      if (n.inStreamingPool) poolsTd.appendChild(makeBadge("流媒体", "badge-pool"));
-      if (n.inGeneralPool) poolsTd.appendChild(makeBadge("日常", "badge-pool"));
-      if (!n.inVideoPool && !n.inStreamingPool && !n.inGeneralPool) {
+      if (n.disabled) {
         const dash = document.createElement("span");
-        dash.className = "muted";
-        dash.textContent = "-";
+        dash.className = "muted tiny";
+        dash.textContent = "已禁用";
         poolsTd.appendChild(dash);
+      } else {
+        const pinGroup = document.createElement("div");
+        pinGroup.className = "pool-pin-group";
+        pinGroup.appendChild(makePoolButton("视频", "video", n.inVideoPool, pinSets.video.has(n.name), n.name));
+        pinGroup.appendChild(makePoolButton("流媒体", "streaming", n.inStreamingPool, pinSets.streaming.has(n.name), n.name));
+        pinGroup.appendChild(makePoolButton("日常", "general", n.inGeneralPool, pinSets.general.has(n.name), n.name));
+        poolsTd.appendChild(pinGroup);
       }
 
       const latTd = document.createElement("td");
       latTd.className = "mono";
+      const latWrap = document.createElement("div");
+      latWrap.className = "metric-pair";
       if (n.latencyMs > 0) {
-        latTd.appendChild(makeBadge(n.latencyMs + " ms", n.latencyMs < 150 ? "badge-ok" : "badge-warn"));
+        latWrap.appendChild(makeBadge(n.latencyMs + " ms", n.latencyMs < 150 ? "badge-ok" : "badge-warn"));
+        if (n.latencyJitterMs && n.latencyJitterMs > 0) {
+          const jitter = Math.round(n.latencyJitterMs);
+          const jitterCls = jitter > 300 ? "badge-danger" : (jitter > 120 ? "badge-warn" : "badge-ok");
+          latWrap.appendChild(makeBadge("±" + jitter + "ms", jitterCls));
+        }
       } else if (n.latencyMs < 0) {
-        latTd.appendChild(makeBadge("超时", "badge-danger"));
+        latWrap.appendChild(makeBadge("超时", "badge-danger"));
       } else {
-        latTd.textContent = "未测";
+        const untest = document.createElement("span");
+        untest.className = "muted small";
+        untest.textContent = "未测";
+        latWrap.appendChild(untest);
       }
+      latTd.appendChild(latWrap);
 
       const speedTd = document.createElement("td");
       speedTd.className = "mono";
       speedTd.textContent = n.speedMbps > 0 ? n.speedMbps.toFixed(1) + " Mbps" : "-";
 
       const unlockTd = document.createElement("td");
-      if (n.unlockNetflix) unlockTd.appendChild(makeBadge("NF", "badge-ok"));
-      if (n.unlockDisney) unlockTd.appendChild(makeBadge("D+", "badge-ok"));
+      const unlockWrap = document.createElement("div");
+      unlockWrap.className = "metric-pair";
+      if (n.unlockNetflix) unlockWrap.appendChild(makeBadge("NF", "badge-ok"));
+      if (n.unlockDisney) unlockWrap.appendChild(makeBadge("D+", "badge-ok"));
       if (!n.unlockNetflix && !n.unlockDisney) {
         const dash = document.createElement("span");
         dash.className = "muted";
         dash.textContent = "-";
-        unlockTd.appendChild(dash);
+        unlockWrap.appendChild(dash);
       }
+      unlockTd.appendChild(unlockWrap);
 
       const actionTd = document.createElement("td");
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "btn btn-sm " + (n.disabled ? "btn-secondary" : "btn-ghost");
-      btn.textContent = n.disabled ? "已禁用 (点击启用)" : "启用中 (点击禁用)";
-      btn.addEventListener("click", function () {
+      const toggleBtn = document.createElement("button");
+      toggleBtn.type = "button";
+      toggleBtn.className = "switch-btn" + (n.disabled ? "" : " enabled");
+      const track = document.createElement("span");
+      track.className = "switch-track";
+      const label = document.createElement("span");
+      label.textContent = n.disabled ? "已禁用" : "启用中";
+      toggleBtn.appendChild(track);
+      toggleBtn.appendChild(label);
+      toggleBtn.addEventListener("click", function () {
         toggleNode(n.name, !n.disabled);
       });
-      actionTd.appendChild(btn);
+      actionTd.appendChild(toggleBtn);
 
       tr.appendChild(nameTd);
       tr.appendChild(regionTd);
@@ -335,13 +675,6 @@
     });
 
     nodesTbody.replaceChildren.apply(nodesTbody, rows);
-  }
-
-  function makeBadge(text, cls) {
-    const span = document.createElement("span");
-    span.className = "badge " + cls;
-    span.textContent = text;
-    return span;
   }
 
   async function toggleNode(name, disabled) {
@@ -357,6 +690,85 @@
     }
   }
 
+  async function triggerLatencyProbe() {
+    try {
+      await api("/api/probe/latency", { method: "POST", body: "{}" });
+      showToast("已启动全节点延迟检测", false);
+      await refreshAll();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  async function triggerSpeedProbe() {
+    try {
+      await api("/api/probe/speed", { method: "POST", body: "{}" });
+      showToast("已启动带宽与流媒体解锁检测（约需 20~60 秒）", false);
+      await refreshAll();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  async function resetPool(poolName) {
+    try {
+      await api("/api/schedule/reset", {
+        method: "POST",
+        body: JSON.stringify({ pool: poolName })
+      });
+      showToast(poolName === "all" ? "已恢复全部节点池为自动优选" : "已恢复为自动优选", false);
+      await refreshAll();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  navItems.forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      switchTab(btn.getAttribute("data-tab"));
+    });
+  });
+
+  importModeBtns.forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      const mode = btn.getAttribute("data-import-mode");
+      importModeBtns.forEach(function (other) {
+        other.classList.toggle("active", other === btn);
+      });
+      importUrlPane.classList.toggle("hidden", mode !== "url");
+      importYamlPane.classList.toggle("hidden", mode !== "yaml");
+    });
+  });
+
+  regionPills.forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      activeRegionFilter = btn.getAttribute("data-region") || "ALL";
+      regionPills.forEach(function (other) {
+        other.classList.toggle("active", other === btn);
+      });
+      renderNodes();
+    });
+  });
+
+  poolResetButtons.forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      resetPool(btn.getAttribute("data-reset-pool") || "all");
+    });
+  });
+
+  copyProxyBtn.addEventListener("click", function () {
+    copyText(currentProxyAddress, "代理地址");
+  });
+
+  copyUrlBtn.addEventListener("click", function () {
+    copyText("http://" + currentProxyAddress, "代理 URL");
+  });
+
+  copyShellBtn.addEventListener("click", function () {
+    const cmd = "export https_proxy=http://" + currentProxyAddress + " http_proxy=http://" + currentProxyAddress;
+    copyText(cmd, "终端环境变量");
+  });
+
   loginForm.addEventListener("submit", async function (e) {
     e.preventDefault();
     try {
@@ -365,7 +777,7 @@
         body: JSON.stringify({ token: tokenInput.value })
       });
       tokenInput.value = "";
-      setLoggedIn(res.csrfToken || "");
+      setLoggedIn(res.csrfToken || "", false);
       showToast("登录成功", false);
     } catch (err) {
       showToast(err.message, true);
@@ -412,24 +824,26 @@
     }
   });
 
-  probeLatencyBtn.addEventListener("click", async function () {
+  latencyButtons.forEach(function (btn) {
+    if (btn) btn.addEventListener("click", triggerLatencyProbe);
+  });
+
+  speedButtons.forEach(function (btn) {
+    if (btn) btn.addEventListener("click", triggerSpeedProbe);
+  });
+
+  rebalanceBtn.addEventListener("click", async function () {
     try {
-      await api("/api/probe/latency", { method: "POST", body: "{}" });
-      showToast("已启动全节点延迟检测", false);
+      await api("/api/schedule/rebalance", { method: "POST", body: "{}" });
+      showToast("已重新平衡并热更新三池规则", false);
       await refreshAll();
     } catch (err) {
       showToast(err.message, true);
     }
   });
 
-  probeSpeedBtn.addEventListener("click", async function () {
-    try {
-      await api("/api/probe/speed", { method: "POST", body: "{}" });
-      showToast("已启动带宽与流媒体解锁检测（约需 20~60 秒）", false);
-      await refreshAll();
-    } catch (err) {
-      showToast(err.message, true);
-    }
+  resetAllOverridesBtn.addEventListener("click", function () {
+    resetPool("all");
   });
 
   settingsForm.addEventListener("submit", async function (e) {
@@ -454,8 +868,9 @@
     }
   });
 
-  filterRegionEl.addEventListener("change", renderNodes);
+  nodeSearchEl.addEventListener("input", renderNodes);
   filterStatusEl.addEventListener("change", renderNodes);
+  nodeSortEl.addEventListener("change", renderNodes);
 
   checkSession();
 })();
