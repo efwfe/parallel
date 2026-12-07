@@ -16,6 +16,18 @@
 
 ## 快速开始
 
+### 桌面客户端（macOS / Windows / Linux）
+
+可直接前往 [GitHub Releases](https://github.com/efwfe/parallel/releases) 下载对应平台的桌面安装包（内置 `mihomo` 内核与 Geo 数据，开箱即用）：
+
+- **macOS (`arm64` / `amd64`)**：打开 `parallel-desktop-darwin-*.dmg`，将 `Parallel.app` 拖入「应用程序」文件夹。
+  > 由于 GitHub Actions 构建产物未经过 Apple 付费开发者证书公证，首次打开若提示「无法验证开发者」或「已损坏」，请在终端执行一次以下命令解除隔离属性即可正常打开：
+  > ```bash
+  > xattr -cr /Applications/Parallel.app
+  > ```
+- **Windows (`amd64`)**：解压 `parallel-desktop-windows-amd64.zip`，直接双击运行 `parallel-desktop.exe`。
+- **Linux (`amd64` / `arm64`)**：解压 `parallel-desktop-linux-*.tar.gz`，运行 `./parallel-desktop`。
+
 ### Docker Compose 部署
 
 ```bash
