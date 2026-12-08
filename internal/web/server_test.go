@@ -498,3 +498,44 @@ func TestUpdateSettingsProxyHostAndPort(t *testing.T) {
 		t.Fatalf("unexpected /api/status proxy endpoint: %+v", st)
 	}
 }
+
+func TestStatusReturnsSavedSubscriptionURL(t *testing.T) {
+	const token = "sub-url-test-token-123456"
+	ts, store := newTestServer(t, token)
+
+	const wantURL = "https://sub.example.com/api/v1/client/subscribe?token=secret-abc"
+	err := store.SetSubscription(
+		config.SubscriptionInfo{URL: wantURL},
+		[]map[string]any{
+			{"name": "HK-1", "type": "vless", "server": "hk1.example.com", "port": 443},
+		},
+		map[string]string{"HK-1": "HK"},
+	)
+	if err != nil {
+		t.Fatalf("SetSubscription: %v", err)
+	}
+
+	req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/status", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET /api/status: %v", err)
+	}
+	defer resp.Body.Close()
+
+	var payload struct {
+		Subscription struct {
+			HasURL bool   `json:"hasUrl"`
+			URL    string `json:"url"`
+		} `json:"subscription"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		t.Fatalf("decode /api/status: %v", err)
+	}
+	if !payload.Subscription.HasURL || payload.Subscription.URL != wantURL {
+		t.Fatalf("expected subscription.url=%q, got %+v", wantURL, payload.Subscription)
+	}
+}

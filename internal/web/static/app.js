@@ -6,6 +6,7 @@
   let allNodes = [];
   let lastStatus = null;
   let settingsLoaded = false;
+  let subUrlLoaded = false;
   let activeRegionFilter = "ALL";
   let currentProxyAddress = "";
   const dlHistory = [];
@@ -14,8 +15,7 @@
   const tabTitles = {
     overview: "实时总览",
     nodes: "节点与调度",
-    subscription: "订阅管理",
-    settings: "策略设置"
+    settings: "设置"
   };
 
   const loginView = document.getElementById("login-view");
@@ -74,6 +74,7 @@
   const subUpdatedTextEl = document.getElementById("sub-updated-text");
   const importForm = document.getElementById("import-form");
   const subUrlInput = document.getElementById("sub-url");
+  const copySubUrlBtn = document.getElementById("copy-sub-url-btn");
   const subYamlInput = document.getElementById("sub-yaml");
   const importUrlPane = document.getElementById("import-url-pane");
   const importYamlPane = document.getElementById("import-yaml-pane");
@@ -223,6 +224,7 @@
   function setLoggedIn(csrf, isDesktopMode) {
     csrfToken = csrf;
     settingsLoaded = false;
+    subUrlLoaded = false;
     if (isDesktopMode) {
       logoutBtn.classList.add("hidden");
     } else {
@@ -238,6 +240,7 @@
   function setLoggedOut() {
     csrfToken = "";
     settingsLoaded = false;
+    subUrlLoaded = false;
     if (pollTimer) {
       clearInterval(pollTimer);
       pollTimer = null;
@@ -415,6 +418,13 @@
       btn.textContent = st.speedTesting ? "测速中..." : (btn.id === "probe-speed-btn" ? "测带宽 + 流媒体解锁" : "测带宽 + 解锁");
     });
     refreshSubBtn.disabled = !st.subscription.hasUrl;
+    if (copySubUrlBtn) {
+      copySubUrlBtn.disabled = !st.subscription.url;
+    }
+    if (st.subscription && st.subscription.url && !subUrlLoaded && document.activeElement !== subUrlInput) {
+      subUrlInput.value = st.subscription.url;
+      subUrlLoaded = true;
+    }
 
     if (st.subscription.updatedAt && st.nodeCount > 0) {
       const used = (st.subscription.upload || 0) + (st.subscription.download || 0);
@@ -827,6 +837,12 @@
     copyText(cmd, "终端环境变量");
   });
 
+  if (copySubUrlBtn) {
+    copySubUrlBtn.addEventListener("click", function () {
+      copyText(subUrlInput.value.trim(), "订阅链接");
+    });
+  }
+
   loginForm.addEventListener("submit", async function (e) {
     e.preventDefault();
     try {
@@ -865,6 +881,7 @@
         body: JSON.stringify({ url: urlVal, yaml: yamlVal })
       });
       subYamlInput.value = "";
+      subUrlLoaded = false;
       showToast("导入成功，共 " + res.nodeCount + " 个有效节点，正在自动测延迟", false);
       await refreshAll();
     } catch (err) {
@@ -875,6 +892,7 @@
   refreshSubBtn.addEventListener("click", async function () {
     try {
       const res = await api("/api/subscription/refresh", { method: "POST", body: "{}" });
+      subUrlLoaded = false;
       showToast("订阅更新成功，共 " + res.nodeCount + " 个节点", false);
       await refreshAll();
     } catch (err) {

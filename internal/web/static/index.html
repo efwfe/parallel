@@ -52,13 +52,9 @@
           <span>节点与调度</span>
           <span id="nav-node-count" class="nav-pill mono num">0</span>
         </button>
-        <button type="button" class="nav-item" data-tab="subscription">
-          <span class="nav-dot"></span>
-          <span>订阅管理</span>
-        </button>
         <button type="button" class="nav-item" data-tab="settings">
           <span class="nav-dot"></span>
-          <span>策略设置</span>
+          <span>设置</span>
         </button>
       </nav>
 
@@ -281,70 +277,62 @@
           </section>
         </section>
 
-        <!-- Tab 3: Subscription -->
-        <section id="tab-subscription" class="tab-panel hidden">
+        <!-- Tab 3: Settings (Unified Subscription + Proxy & Routing Strategy) -->
+        <section id="tab-settings" class="tab-panel hidden">
           <header class="page-header">
             <div>
-              <h1>订阅管理与探测</h1>
-              <p id="sub-meta" class="muted small">尚未导入订阅</p>
+              <h1>设置</h1>
+              <p id="sub-meta" class="muted small">订阅管理、代理端口监听与并行分流策略统一配置</p>
             </div>
             <div class="header-actions">
               <button id="refresh-sub-btn" type="button" class="btn btn-secondary btn-sm">更新当前订阅</button>
               <button id="sub-latency-btn" type="button" class="btn btn-secondary btn-sm">测延迟</button>
-              <button id="sub-speed-btn" type="button" class="btn btn-primary btn-sm">测带宽 + 解锁</button>
+              <button id="sub-speed-btn" type="button" class="btn btn-secondary btn-sm">测带宽 + 解锁</button>
             </div>
           </header>
 
           <section class="card">
             <div class="card-header">
-              <h2>流量配额与订阅状态</h2>
-              <span id="sub-expire-text" class="muted small mono">--</span>
-            </div>
-            <div class="quota-wrap">
-              <div class="quota-stats">
-                <span id="sub-quota-text" class="mono small num">尚未获取到流量配额信息</span>
-                <span id="sub-updated-text" class="muted small mono">--</span>
-              </div>
-              <div class="bar-track quota-track">
-                <div id="sub-quota-fill" class="bar-fill" style="width: 0%"></div>
-              </div>
-            </div>
-          </section>
-
-          <section class="card">
-            <div class="card-header">
-              <h2>导入 Clash 订阅</h2>
+              <h2>订阅与流量配额</h2>
               <div class="segmented" role="tablist">
                 <button type="button" class="seg-btn active" data-import-mode="url">订阅链接</button>
                 <button type="button" class="seg-btn" data-import-mode="yaml">粘贴 YAML / Base64</button>
               </div>
             </div>
-            <form id="import-form" class="stack">
-              <div id="import-url-pane" class="stack">
-                <label for="sub-url">Clash 订阅链接 (URL)</label>
-                <input id="sub-url" type="url" class="mono" placeholder="https://example.com/api/v1/client/subscribe?token=...">
+            <div class="stack">
+              <div class="quota-wrap">
+                <div class="quota-stats">
+                  <span id="sub-quota-text" class="mono small num">尚未获取到流量配额信息</span>
+                  <span class="muted small mono"><span id="sub-expire-text">--</span> · <span id="sub-updated-text">--</span></span>
+                </div>
+                <div class="bar-track quota-track">
+                  <div id="sub-quota-fill" class="bar-fill" style="width: 0%"></div>
+                </div>
               </div>
-              <div id="import-yaml-pane" class="stack hidden">
-                <label for="sub-yaml">Clash YAML 或 Base64 节点内容</label>
-                <textarea id="sub-yaml" rows="7" class="mono" placeholder="proxies:&#10;  - name: ..."></textarea>
-              </div>
-              <div class="action-bar">
-                <button type="submit" class="btn btn-primary">导入并应用配置</button>
-              </div>
-            </form>
-          </section>
-        </section>
-
-        <!-- Tab 4: Settings -->
-        <section id="tab-settings" class="tab-panel hidden">
-          <header class="page-header">
-            <div>
-              <h1>并行分流策略设置</h1>
-              <p class="muted small">修改后自动重新计算三池并发并热重载 mihomo 内核</p>
+              <form id="import-form" class="stack">
+                <div id="import-url-pane" class="stack">
+                  <label for="sub-url">Clash 订阅链接 (URL)</label>
+                  <div class="endpoint-row">
+                    <input id="sub-url" type="url" class="mono" placeholder="https://example.com/api/v1/client/subscribe?token=...">
+                    <button id="copy-sub-url-btn" type="button" class="btn btn-ghost btn-sm" disabled>复制链接</button>
+                  </div>
+                </div>
+                <div id="import-yaml-pane" class="stack hidden">
+                  <label for="sub-yaml">Clash YAML 或 Base64 节点内容</label>
+                  <textarea id="sub-yaml" rows="6" class="mono" placeholder="proxies:&#10;  - name: ..."></textarea>
+                </div>
+                <div class="action-bar">
+                  <button type="submit" class="btn btn-primary">导入并应用订阅</button>
+                </div>
+              </form>
             </div>
-          </header>
+          </section>
 
           <section class="card">
+            <div class="card-header">
+              <h2>代理监听与分流策略</h2>
+              <span class="muted small">保存后自动重新计算三池并发并热重载 mihomo 内核</span>
+            </div>
             <form id="settings-form" class="settings-grid">
               <div class="field">
                 <label for="pref-region">优先地区（视频 / 流媒体）</label>

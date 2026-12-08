@@ -509,6 +509,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, _ sessionE
 		"healthyCount":   healthyCount,
 		"subscription": map[string]any{
 			"hasUrl":    state.Subscription.URL != "",
+			"url":       state.Subscription.URL,
 			"maskedUrl": maskSubscriptionURL(state.Subscription.URL),
 			"upload":    state.Subscription.Upload,
 			"download":  state.Subscription.Download,
