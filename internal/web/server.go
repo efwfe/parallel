@@ -33,7 +33,25 @@ const (
 	sessionCookieName = "parallel_session"
 	sessionTTL        = 24 * time.Hour
 	maxRequestBody    = 2 << 20 // 2 MiB
+	maxRecentConns    = 150
 )
+
+type connectionLogEntry struct {
+	ID              string    `json:"id"`
+	Host            string    `json:"host"`
+	DestinationIP   string    `json:"destinationIp,omitempty"`
+	DestinationPort string    `json:"destinationPort,omitempty"`
+	Network         string    `json:"network,omitempty"`
+	Rule            string    `json:"rule"`
+	RulePayload     string    `json:"rulePayload,omitempty"`
+	Chains          []string  `json:"chains"`
+	Outbound        string    `json:"outbound"`
+	Direct          bool      `json:"direct"`
+	UploadBytes     int64     `json:"uploadBytes"`
+	DownloadBytes   int64     `json:"downloadBytes"`
+	Active          bool      `json:"active"`
+	LastSeen        time.Time `json:"lastSeen"`
+}
 
 type sessionEntry struct {
 	expiresAt time.Time
@@ -116,6 +134,9 @@ type Server struct {
 	prevUL         int64
 	prevSampleTime time.Time
 
+	connMu      sync.Mutex
+	recentConns map[string]connectionLogEntry
+
 	handler http.Handler
 }
 
@@ -145,6 +166,7 @@ func NewServer(
 		desktopMode:  env.DesktopMode,
 		logger:       logger,
 		sessions:     make(map[string]sessionEntry),
+		recentConns:  make(map[string]connectionLogEntry),
 		apiLimiter:   newIPLimiter(10, 30),
 		loginLimiter: newIPLimiter(5.0/60.0, 10),
 	}
@@ -166,6 +188,10 @@ func NewServer(
 	mux.HandleFunc("/api/schedule/pools", s.requireAuth(true, s.handleSetSchedulePools))
 	mux.HandleFunc("/api/schedule/reset", s.requireAuth(true, s.handleResetSchedule))
 	mux.HandleFunc("/api/schedule/rebalance", s.requireAuth(true, s.handleRebalanceSchedule))
+	mux.HandleFunc("/api/connections", s.requireAuth(false, s.handleConnections))
+	mux.HandleFunc("/api/rules", s.requireAuth(false, s.handleGetRules))
+	mux.HandleFunc("/api/rules/add", s.requireAuth(true, s.handleAddRule))
+	mux.HandleFunc("/api/rules/delete", s.requireAuth(true, s.handleDeleteRule))
 	mux.Handle("/", http.FileServer(http.FS(subFS)))
 
 	s.handler = s.withSecurityMiddleware(mux)
@@ -454,6 +480,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, _ sessionE
 	if err != nil {
 		conns = &mihomo.ConnectionsSnapshot{}
 	}
+	s.recordConnections(conns)
 
 	dlRate, ulRate := s.computeRates(conns.DownloadTotal, conns.UploadTotal)
 
@@ -933,6 +960,188 @@ func (s *Server) buildSchedulePayload(includeOK bool, state config.AppState, poo
 		payload["ok"] = true
 	}
 	return payload
+}
+
+func (s *Server) handleConnections(w http.ResponseWriter, r *http.Request, _ sessionEntry) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	conns, err := s.mgr.GetConnections(r.Context())
+	if err != nil {
+		conns = &mihomo.ConnectionsSnapshot{}
+	}
+	entries := s.recordConnections(conns)
+	state := s.store.Snapshot()
+	rules := state.CustomRules
+	if rules == nil {
+		rules = []config.CustomRule{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"connections": entries,
+		"rules":       rules,
+	})
+}
+
+func (s *Server) handleGetRules(w http.ResponseWriter, r *http.Request, _ sessionEntry) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	rules := s.store.Snapshot().CustomRules
+	if rules == nil {
+		rules = []config.CustomRule{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"rules": rules})
+}
+
+func (s *Server) handleAddRule(w http.ResponseWriter, r *http.Request, _ sessionEntry) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req config.CustomRule
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	rules, err := s.store.AddCustomRule(req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.prober.ApplyConfig(r.Context()); err != nil {
+		s.logger.Error("apply config after add rule failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to reload proxy config")
+		return
+	}
+	if rules == nil {
+		rules = []config.CustomRule{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":    true,
+		"rules": rules,
+	})
+}
+
+func (s *Server) handleDeleteRule(w http.ResponseWriter, r *http.Request, _ sessionEntry) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req struct {
+		Type  string `json:"type"`
+		Value string `json:"value"`
+	}
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if strings.TrimSpace(req.Value) == "" {
+		writeError(w, http.StatusBadRequest, "rule value is required")
+		return
+	}
+	rules, err := s.store.DeleteCustomRule(req.Type, req.Value)
+	if err != nil {
+		s.logger.Error("delete rule failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to delete rule")
+		return
+	}
+	if err := s.prober.ApplyConfig(r.Context()); err != nil {
+		s.logger.Error("apply config after delete rule failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to reload proxy config")
+		return
+	}
+	if rules == nil {
+		rules = []config.CustomRule{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":    true,
+		"rules": rules,
+	})
+}
+
+func (s *Server) recordConnections(snap *mihomo.ConnectionsSnapshot) []connectionLogEntry {
+	now := time.Now().UTC()
+
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+
+	for id, entry := range s.recentConns {
+		entry.Active = false
+		s.recentConns[id] = entry
+	}
+
+	if snap != nil {
+		for _, c := range snap.Connections {
+			id := strings.TrimSpace(c.ID)
+			if id == "" {
+				id = c.Metadata.Host + "|" + c.Metadata.DestinationIP + "|" + c.Metadata.DestinationPort
+			}
+			host := strings.TrimSpace(c.Metadata.Host)
+			if host == "" {
+				host = strings.TrimSpace(c.Metadata.DestinationIP)
+			}
+			outbound := "DIRECT"
+			if len(c.Chains) > 0 && strings.TrimSpace(c.Chains[0]) != "" {
+				outbound = c.Chains[0]
+			}
+			chains := append([]string(nil), c.Chains...)
+			s.recentConns[id] = connectionLogEntry{
+				ID:              id,
+				Host:            host,
+				DestinationIP:   c.Metadata.DestinationIP,
+				DestinationPort: c.Metadata.DestinationPort,
+				Network:         c.Metadata.Network,
+				Rule:            c.Rule,
+				RulePayload:     c.RulePayload,
+				Chains:          chains,
+				Outbound:        outbound,
+				Direct:          strings.EqualFold(outbound, "DIRECT"),
+				UploadBytes:     c.Upload,
+				DownloadBytes:   c.Download,
+				Active:          true,
+				LastSeen:        now,
+			}
+		}
+	}
+
+	if len(s.recentConns) > maxRecentConns {
+		type candidate struct {
+			id       string
+			active   bool
+			lastSeen time.Time
+		}
+		all := make([]candidate, 0, len(s.recentConns))
+		for id, entry := range s.recentConns {
+			all = append(all, candidate{id: id, active: entry.Active, lastSeen: entry.LastSeen})
+		}
+		sort.Slice(all, func(i, j int) bool {
+			if all[i].active != all[j].active {
+				return !all[i].active
+			}
+			return all[i].lastSeen.Before(all[j].lastSeen)
+		})
+		excess := len(s.recentConns) - maxRecentConns
+		for i := 0; i < excess; i++ {
+			delete(s.recentConns, all[i].id)
+		}
+	}
+
+	out := make([]connectionLogEntry, 0, len(s.recentConns))
+	for _, entry := range s.recentConns {
+		out = append(out, entry)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Active != out[j].Active {
+			return out[i].Active
+		}
+		if !out[i].LastSeen.Equal(out[j].LastSeen) {
+			return out[i].LastSeen.After(out[j].LastSeen)
+		}
+		return out[i].DownloadBytes > out[j].DownloadBytes
+	})
+	return out
 }
 
 func (s *Server) computeRates(dlTotal, ulTotal int64) (int64, int64) {

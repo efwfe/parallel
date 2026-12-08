@@ -27,13 +27,18 @@ type ConnectionsSnapshot struct {
 
 // Connection describes a single active proxied connection in mihomo.
 type Connection struct {
-	ID       string   `json:"id"`
-	Upload   int64    `json:"upload"`
-	Download int64    `json:"download"`
-	Chains   []string `json:"chains"`
-	Rule     string   `json:"rule"`
-	Metadata struct {
-		Host string `json:"host"`
+	ID          string   `json:"id"`
+	Upload      int64    `json:"upload"`
+	Download    int64    `json:"download"`
+	Start       string   `json:"start"`
+	Chains      []string `json:"chains"`
+	Rule        string   `json:"rule"`
+	RulePayload string   `json:"rulePayload"`
+	Metadata    struct {
+		Host            string `json:"host"`
+		DestinationIP   string `json:"destinationIP"`
+		DestinationPort string `json:"destinationPort"`
+		Network         string `json:"network"`
 	} `json:"metadata"`
 }
 

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -240,6 +241,13 @@ type PoolOverrides struct {
 	General   []string `json:"general,omitempty"`
 }
 
+// CustomRule defines a user-managed domain routing rule emitted before CN/DIRECT rules.
+type CustomRule struct {
+	Type   string `json:"type"`
+	Value  string `json:"value"`
+	Target string `json:"target"`
+}
+
 // AppState is the persisted application state.
 type AppState struct {
 	Settings      Settings               `json:"settings"`
@@ -247,6 +255,7 @@ type AppState struct {
 	RawProxies    []map[string]any       `json:"rawProxies"`
 	Metrics       map[string]*NodeMetric `json:"metrics"`
 	PoolOverrides PoolOverrides          `json:"poolOverrides,omitempty"`
+	CustomRules   []CustomRule           `json:"customRules,omitempty"`
 }
 
 // Store provides thread-safe atomic persistence for AppState.
@@ -323,6 +332,7 @@ func (s *Store) Snapshot() AppState {
 		RawProxies:    make([]map[string]any, len(s.state.RawProxies)),
 		Metrics:       make(map[string]*NodeMetric, len(s.state.Metrics)),
 		PoolOverrides: clonePoolOverrides(s.state.PoolOverrides),
+		CustomRules:   append([]CustomRule(nil), s.state.CustomRules...),
 	}
 	for i, p := range s.state.RawProxies {
 		m := make(map[string]any, len(p))
@@ -554,6 +564,113 @@ func (s *Store) ToggleNode(name string, disabled bool) (bool, error) {
 		return true, err
 	}
 	return true, nil
+}
+
+// ValidateAndNormalizeCustomRule validates and normalizes a user-defined domain routing rule.
+func ValidateAndNormalizeCustomRule(r CustomRule) (CustomRule, error) {
+	ruleType := strings.ToUpper(strings.TrimSpace(r.Type))
+	if ruleType == "" {
+		ruleType = "DOMAIN-SUFFIX"
+	}
+	switch ruleType {
+	case "DOMAIN-SUFFIX", "DOMAIN", "DOMAIN-KEYWORD":
+	default:
+		return CustomRule{}, fmt.Errorf("unsupported rule type %q", r.Type)
+	}
+
+	val := strings.ToLower(strings.TrimSpace(r.Value))
+	if strings.HasPrefix(val, "http://") || strings.HasPrefix(val, "https://") {
+		if parsed, err := url.Parse(val); err == nil && parsed.Hostname() != "" {
+			val = strings.ToLower(strings.TrimSpace(parsed.Hostname()))
+		}
+	}
+	if host, _, err := net.SplitHostPort(val); err == nil && host != "" {
+		val = host
+	} else if idx := strings.IndexByte(val, ':'); idx > 0 && !strings.Contains(val, "::") {
+		val = val[:idx]
+	}
+	val = strings.TrimPrefix(val, ".")
+	val = strings.TrimSuffix(val, ".")
+
+	if val == "" {
+		return CustomRule{}, errors.New("rule value cannot be empty")
+	}
+	if len(val) > 253 {
+		return CustomRule{}, errors.New("rule value is too long")
+	}
+	for _, ch := range val {
+		if ch <= 0x20 || ch == ',' || ch == 0x7f {
+			return CustomRule{}, errors.New("rule value contains invalid whitespace, comma, or control characters")
+		}
+	}
+
+	target := strings.ToLower(strings.TrimSpace(r.Target))
+	switch target {
+	case "video", "streaming", "general", "direct":
+	default:
+		return CustomRule{}, fmt.Errorf("unsupported rule target %q", r.Target)
+	}
+
+	return CustomRule{
+		Type:   ruleType,
+		Value:  val,
+		Target: target,
+	}, nil
+}
+
+// AddCustomRule validates, deduplicates (updating target if present), and persists a CustomRule.
+func (s *Store) AddCustomRule(rule CustomRule) ([]CustomRule, error) {
+	clean, err := ValidateAndNormalizeCustomRule(rule)
+	if err != nil {
+		return nil, err
+	}
+
+	s.mu.Lock()
+	updated := false
+	for i := range s.state.CustomRules {
+		if strings.EqualFold(s.state.CustomRules[i].Type, clean.Type) &&
+			strings.EqualFold(s.state.CustomRules[i].Value, clean.Value) {
+			s.state.CustomRules[i].Target = clean.Target
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		s.state.CustomRules = append(s.state.CustomRules, clean)
+	}
+	out := append([]CustomRule(nil), s.state.CustomRules...)
+	s.mu.Unlock()
+
+	if err := s.Save(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// DeleteCustomRule removes any matching rule and persists state.
+func (s *Store) DeleteCustomRule(ruleType, value string) ([]CustomRule, error) {
+	rt := strings.ToUpper(strings.TrimSpace(ruleType))
+	if rt == "" {
+		rt = "DOMAIN-SUFFIX"
+	}
+	rv := strings.ToLower(strings.TrimSpace(value))
+
+	s.mu.Lock()
+	filtered := make([]CustomRule, 0, len(s.state.CustomRules))
+	for _, r := range s.state.CustomRules {
+		if strings.EqualFold(r.Type, rt) && strings.EqualFold(r.Value, rv) {
+			continue
+		}
+		filtered = append(filtered, r)
+	}
+	s.state.CustomRules = filtered
+	out := append([]CustomRule(nil), s.state.CustomRules...)
+	s.mu.Unlock()
+
+	if err := s.Save(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {

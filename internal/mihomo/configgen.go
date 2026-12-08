@@ -243,25 +243,48 @@ func GenerateConfigWithPrev(state config.AppState, prev PoolSnapshot, proxyPort 
 			"proxies": probeTargets,
 		},
 	}
-	doc["rules"] = []string{
+	rules := []string{
 		"GEOIP,LAN,DIRECT,no-resolve",
 		"GEOSITE,private,DIRECT",
+	}
+	for _, rawRule := range state.CustomRules {
+		cr, err := config.ValidateAndNormalizeCustomRule(rawRule)
+		if err != nil {
+			continue
+		}
+		target := ""
+		switch cr.Target {
+		case "video":
+			target = GroupVideo
+		case "streaming":
+			target = GroupStreaming
+		case "general":
+			target = GroupGeneral
+		case "direct":
+			target = "DIRECT"
+		default:
+			continue
+		}
+		rules = append(rules, fmt.Sprintf("%s,%s,%s", cr.Type, cr.Value, target))
+	}
+	rules = append(rules,
 		"GEOSITE,cn,DIRECT",
 		"GEOIP,CN,DIRECT,no-resolve",
-		"GEOSITE,youtube," + GroupVideo,
-		"DOMAIN-SUFFIX,googlevideo.com," + GroupVideo,
-		"GEOSITE,twitch," + GroupVideo,
-		"GEOSITE,bahamut," + GroupVideo,
-		"DOMAIN-KEYWORD,emby," + GroupVideo,
-		"GEOSITE,netflix," + GroupStreaming,
-		"GEOSITE,disney," + GroupStreaming,
-		"GEOSITE,hbo," + GroupStreaming,
-		"GEOSITE,primevideo," + GroupStreaming,
-		"GEOSITE,openai," + GroupStreaming,
-		"DOMAIN-SUFFIX,claude.ai," + GroupStreaming,
-		"DOMAIN-SUFFIX,anthropic.com," + GroupStreaming,
-		"MATCH," + GroupGeneral,
-	}
+		"GEOSITE,youtube,"+GroupVideo,
+		"DOMAIN-SUFFIX,googlevideo.com,"+GroupVideo,
+		"GEOSITE,twitch,"+GroupVideo,
+		"GEOSITE,bahamut,"+GroupVideo,
+		"DOMAIN-KEYWORD,emby,"+GroupVideo,
+		"GEOSITE,netflix,"+GroupStreaming,
+		"GEOSITE,disney,"+GroupStreaming,
+		"GEOSITE,hbo,"+GroupStreaming,
+		"GEOSITE,primevideo,"+GroupStreaming,
+		"GEOSITE,openai,"+GroupStreaming,
+		"DOMAIN-SUFFIX,claude.ai,"+GroupStreaming,
+		"DOMAIN-SUFFIX,anthropic.com,"+GroupStreaming,
+		"MATCH,"+GroupGeneral,
+	)
+	doc["rules"] = rules
 
 	out, err := yaml.Marshal(doc)
 	return out, snapshot, err

@@ -879,6 +879,19 @@ input:focus, select:focus, textarea:focus {
   gap: 8px;
 }
 
+.rule-form-row {
+  display: grid;
+  grid-template-columns: 185px minmax(180px, 1fr) 150px auto;
+  gap: 8px;
+  align-items: center;
+}
+
+@media (max-width: 820px) {
+  .rule-form-row {
+    grid-template-columns: 1fr;
+  }
+}
+
 .pill-group {
   display: flex;
   gap: 4px;

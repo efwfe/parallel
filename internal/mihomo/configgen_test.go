@@ -445,3 +445,63 @@ func TestGenerateConfigCustomProxyHostAndPort(t *testing.T) {
 		})
 	}
 }
+
+func TestGenerateConfigCustomRulesPrecedence(t *testing.T) {
+	state := config.AppState{
+		Settings: config.DefaultSettings(),
+		RawProxies: []map[string]any{
+			{"name": "HK-1", "type": "vless", "server": "hk1.example.com", "port": 443},
+		},
+		Metrics: map[string]*config.NodeMetric{
+			"HK-1": {Name: "HK-1", Region: "HK", LatencyMs: 40, SpeedMbps: 100},
+		},
+		CustomRules: []config.CustomRule{
+			{Type: "DOMAIN-SUFFIX", Value: "video-site.example.cn", Target: "video"},
+			{Type: "DOMAIN", Value: "stream.example.org", Target: "streaming"},
+			{Type: "DOMAIN-KEYWORD", Value: "mycloud", Target: "general"},
+			{Type: "DOMAIN-SUFFIX", Value: "internal.example.net", Target: "direct"},
+		},
+	}
+
+	out, _, err := GenerateConfig(state, 7890, "127.0.0.1:9091", "sec", 17891)
+	if err != nil {
+		t.Fatalf("GenerateConfig failed: %v", err)
+	}
+
+	var parsed struct {
+		Rules []string `yaml:"rules"`
+	}
+	if err := yaml.Unmarshal(out, &parsed); err != nil {
+		t.Fatalf("yaml.Unmarshal failed: %v", err)
+	}
+
+	idxOf := func(rule string) int {
+		for i, r := range parsed.Rules {
+			if r == rule {
+				return i
+			}
+		}
+		return -1
+	}
+
+	cnIdx := idxOf("GEOSITE,cn,DIRECT")
+	if cnIdx < 0 {
+		t.Fatalf("missing GEOSITE,cn,DIRECT in rules: %+v", parsed.Rules)
+	}
+
+	wantCustom := []string{
+		"DOMAIN-SUFFIX,video-site.example.cn," + GroupVideo,
+		"DOMAIN,stream.example.org," + GroupStreaming,
+		"DOMAIN-KEYWORD,mycloud," + GroupGeneral,
+		"DOMAIN-SUFFIX,internal.example.net,DIRECT",
+	}
+	for _, want := range wantCustom {
+		idx := idxOf(want)
+		if idx < 0 {
+			t.Fatalf("missing custom rule %q in %+v", want, parsed.Rules)
+		}
+		if idx >= cnIdx {
+			t.Errorf("custom rule %q (idx %d) must precede GEOSITE,cn,DIRECT (idx %d)", want, idx, cnIdx)
+		}
+	}
+}

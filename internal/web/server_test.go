@@ -539,3 +539,88 @@ func TestStatusReturnsSavedSubscriptionURL(t *testing.T) {
 		t.Fatalf("expected subscription.url=%q, got %+v", wantURL, payload.Subscription)
 	}
 }
+
+func TestCustomRulesAndConnectionsAPI(t *testing.T) {
+	const token = "rules-connections-test-token-123"
+	ts, _ := newTestServer(t, token)
+
+	doBearer := func(method, path, body string) *http.Response {
+		var r io.Reader
+		if body != "" {
+			r = strings.NewReader(body)
+		}
+		req, err := http.NewRequest(method, ts.URL+path, r)
+		if err != nil {
+			t.Fatalf("NewRequest %s %s: %v", method, path, err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("Do %s %s: %v", method, path, err)
+		}
+		return resp
+	}
+
+	// 1. Reject invalid rule values (comma injection / newline / unsupported target).
+	badComma := doBearer(http.MethodPost, "/api/rules/add", `{"type":"DOMAIN-SUFFIX","value":"a.com,DIRECT","target":"video"}`)
+	badComma.Body.Close()
+	if badComma.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for comma in rule value, got %d", badComma.StatusCode)
+	}
+
+	badTarget := doBearer(http.MethodPost, "/api/rules/add", `{"type":"DOMAIN-SUFFIX","value":"example.com","target":"invalid"}`)
+	badTarget.Body.Close()
+	if badTarget.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid rule target, got %d", badTarget.StatusCode)
+	}
+
+	// 2. Add rule (with URL cleanup & normalization) and verify via GET /api/rules.
+	addResp := doBearer(http.MethodPost, "/api/rules/add", `{"type":"DOMAIN-SUFFIX","value":"https://Video.Example.CN:8443/watch","target":"video"}`)
+	var addBody struct {
+		OK    bool                `json:"ok"`
+		Rules []config.CustomRule `json:"rules"`
+	}
+	if err := json.NewDecoder(addResp.Body).Decode(&addBody); err != nil {
+		t.Fatalf("decode add response: %v", err)
+	}
+	addResp.Body.Close()
+	if addResp.StatusCode != http.StatusOK || !addBody.OK || len(addBody.Rules) != 1 || addBody.Rules[0].Value != "video.example.cn" || addBody.Rules[0].Target != "video" {
+		t.Fatalf("unexpected add response: status=%d body=%+v", addResp.StatusCode, addBody)
+	}
+
+	// 3. GET /api/connections returns connections slice and persisted rules.
+	connResp := doBearer(http.MethodGet, "/api/connections", "")
+	var connBody struct {
+		Connections []any               `json:"connections"`
+		Rules       []config.CustomRule `json:"rules"`
+	}
+	if err := json.NewDecoder(connResp.Body).Decode(&connBody); err != nil {
+		t.Fatalf("decode /api/connections: %v", err)
+	}
+	connResp.Body.Close()
+	if connResp.StatusCode != http.StatusOK || len(connBody.Rules) != 1 || connBody.Rules[0].Value != "video.example.cn" {
+		t.Fatalf("unexpected /api/connections response: status=%d body=%+v", connResp.StatusCode, connBody)
+	}
+
+	// 4. Delete rule and verify empty rules via GET /api/rules.
+	delResp := doBearer(http.MethodPost, "/api/rules/delete", `{"type":"DOMAIN-SUFFIX","value":"video.example.cn"}`)
+	delResp.Body.Close()
+	if delResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on delete rule, got %d", delResp.StatusCode)
+	}
+
+	listResp := doBearer(http.MethodGet, "/api/rules", "")
+	var listBody struct {
+		Rules []config.CustomRule `json:"rules"`
+	}
+	if err := json.NewDecoder(listResp.Body).Decode(&listBody); err != nil {
+		t.Fatalf("decode /api/rules: %v", err)
+	}
+	listResp.Body.Close()
+	if listResp.StatusCode != http.StatusOK || len(listBody.Rules) != 0 {
+		t.Fatalf("expected empty rules after delete, got status=%d body=%+v", listResp.StatusCode, listBody)
+	}
+}

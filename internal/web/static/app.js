@@ -9,13 +9,25 @@
   let subUrlLoaded = false;
   let activeRegionFilter = "ALL";
   let currentProxyAddress = "";
+  let allConnections = [];
+  let customRules = [];
+  let connFilterMode = "all";
+  let connPaused = false;
   const dlHistory = [];
   const maxSparkSamples = 24;
 
   const tabTitles = {
     overview: "实时总览",
     nodes: "节点与调度",
+    rules: "日志与规则",
     settings: "设置"
+  };
+
+  const ruleTargetLabels = {
+    video: "视频高速并行",
+    streaming: "流媒体解锁",
+    general: "日常粘性并行",
+    direct: "直连 (DIRECT)"
   };
 
   const loginView = document.getElementById("login-view");
@@ -103,6 +115,19 @@
   const proxyUserInput = document.getElementById("proxy-user");
   const proxyPassInput = document.getElementById("proxy-pass");
   const resetAllOverridesBtn = document.getElementById("reset-all-overrides-btn");
+
+  const rulesCountEl = document.getElementById("rules-count");
+  const ruleForm = document.getElementById("rule-form");
+  const ruleTypeInput = document.getElementById("rule-type");
+  const ruleValueInput = document.getElementById("rule-value");
+  const ruleTargetInput = document.getElementById("rule-target");
+  const rulesTbody = document.getElementById("rules-tbody");
+
+  const connsCountEl = document.getElementById("conns-count");
+  const connFilterBtns = document.querySelectorAll("[data-conn-filter]");
+  const connPauseBtn = document.getElementById("conn-pause-btn");
+  const connSearchEl = document.getElementById("conn-search");
+  const connsTbody = document.getElementById("conns-tbody");
 
   const navItems = document.querySelectorAll(".nav-item[data-tab]");
   const tabPanels = document.querySelectorAll(".tab-panel");
@@ -264,14 +289,26 @@
 
   async function refreshAll() {
     try {
-      const [status, nodesResp] = await Promise.all([
+      const reqs = [
         api("/api/status"),
         api("/api/nodes")
-      ]);
+      ];
+      if (!connPaused) {
+        reqs.push(api("/api/connections"));
+      }
+      const results = await Promise.all(reqs);
+      const status = results[0];
+      const nodesResp = results[1];
       lastStatus = status;
       allNodes = Array.isArray(nodesResp.nodes) ? nodesResp.nodes : [];
       renderStatus(status);
       renderNodes();
+      if (results[2]) {
+        allConnections = Array.isArray(results[2].connections) ? results[2].connections : [];
+        customRules = Array.isArray(results[2].rules) ? results[2].rules : [];
+        renderRules();
+        renderConnections();
+      }
     } catch (err) {
       showToast(err.message, true);
     }
@@ -946,9 +983,265 @@
     }
   });
 
+  function suggestRuleDomain(host) {
+    const clean = (host || "").trim().toLowerCase();
+    if (!clean) return "";
+    if (/^\d+\.\d+\.\d+\.\d+$/.test(clean) || clean.indexOf(":") !== -1) {
+      return clean;
+    }
+    const parts = clean.split(".").filter(Boolean);
+    if (parts.length <= 2) {
+      return clean;
+    }
+    const twoLevelSuffixes = new Set([
+      "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+      "co.uk", "co.jp", "com.hk", "com.tw"
+    ]);
+    const lastTwo = parts.slice(-2).join(".");
+    if (twoLevelSuffixes.has(lastTwo) && parts.length >= 3) {
+      return parts.slice(-3).join(".");
+    }
+    return lastTwo;
+  }
+
+  function renderRules() {
+    if (!rulesTbody || !rulesCountEl) return;
+    rulesCountEl.textContent = String(customRules.length);
+
+    if (!customRules.length) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.setAttribute("colspan", "4");
+      td.className = "muted";
+      td.textContent = "暂无自定义域名规则，可在下方实时日志一键添加或手动输入。";
+      tr.appendChild(td);
+      rulesTbody.replaceChildren(tr);
+      return;
+    }
+
+    const rows = customRules.map(function (r) {
+      const tr = document.createElement("tr");
+
+      const typeTd = document.createElement("td");
+      typeTd.appendChild(makeSubtleTag(r.type, true));
+
+      const valTd = document.createElement("td");
+      valTd.className = "mono";
+      valTd.textContent = r.value;
+
+      const targetTd = document.createElement("td");
+      const targetDot = r.target === "direct" ? "dot-idle" : (r.target === "video" ? "dot-ok" : "dot-warn");
+      targetTd.appendChild(makeStatusChip(ruleTargetLabels[r.target] || r.target, targetDot, false));
+
+      const actTd = document.createElement("td");
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn btn-ghost btn-xs";
+      delBtn.textContent = "删除";
+      delBtn.addEventListener("click", function () {
+        deleteCustomRule(r.type, r.value);
+      });
+      actTd.appendChild(delBtn);
+
+      tr.appendChild(typeTd);
+      tr.appendChild(valTd);
+      tr.appendChild(targetTd);
+      tr.appendChild(actTd);
+      return tr;
+    });
+    rulesTbody.replaceChildren.apply(rulesTbody, rows);
+  }
+
+  function renderConnections() {
+    if (!connsTbody || !connsCountEl) return;
+    const query = (connSearchEl ? connSearchEl.value : "").trim().toLowerCase();
+
+    const filtered = allConnections.filter(function (c) {
+      if (connFilterMode === "direct" && !c.direct) return false;
+      if (connFilterMode === "proxy" && c.direct) return false;
+      if (query) {
+        const hay = [
+          c.host || "",
+          c.destinationIp || "",
+          c.rule || "",
+          c.rulePayload || "",
+          c.outbound || ""
+        ].join(" ").toLowerCase();
+        if (hay.indexOf(query) === -1) return false;
+      }
+      return true;
+    });
+
+    connsCountEl.textContent = String(filtered.length);
+
+    if (!filtered.length) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.setAttribute("colspan", "5");
+      td.className = "muted";
+      td.textContent = "暂无匹配连接记录";
+      tr.appendChild(td);
+      connsTbody.replaceChildren(tr);
+      return;
+    }
+
+    const rows = filtered.map(function (c) {
+      const tr = document.createElement("tr");
+
+      const hostTd = document.createElement("td");
+      const hostWrap = document.createElement("div");
+      hostWrap.className = "node-name-cell";
+      const mainHost = document.createElement("span");
+      mainHost.className = "mono";
+      mainHost.textContent = c.host || c.destinationIp || "--";
+      const subHost = document.createElement("span");
+      subHost.className = "node-sub mono";
+      const portPart = c.destinationPort ? ":" + c.destinationPort : "";
+      const netPart = c.network ? c.network.toUpperCase() + " · " : "";
+      subHost.textContent = netPart + (c.destinationIp || "") + portPart + " · " + formatDate(c.lastSeen);
+      hostWrap.appendChild(mainHost);
+      hostWrap.appendChild(subHost);
+      hostTd.appendChild(hostWrap);
+
+      const ruleTd = document.createElement("td");
+      const ruleText = c.rulePayload ? (c.rule + " (" + c.rulePayload + ")") : (c.rule || "-");
+      ruleTd.appendChild(makeSubtleTag(ruleText, true));
+
+      const outTd = document.createElement("td");
+      const outDot = c.direct ? "dot-idle" : (c.active ? "dot-ok" : "dot-warn");
+      const chainText = (Array.isArray(c.chains) && c.chains.length) ? c.chains.join(" → ") : (c.outbound || "DIRECT");
+      outTd.appendChild(makeStatusChip(chainText, outDot, false));
+
+      const trafficTd = document.createElement("td");
+      trafficTd.className = "mono tiny num muted";
+      trafficTd.textContent = "↓ " + formatBytes(c.downloadBytes) + " / ↑ " + formatBytes(c.uploadBytes);
+
+      const actTd = document.createElement("td");
+      const hostName = (c.host || "").trim();
+      const isValidDomain = hostName && !/^\d+\.\d+\.\d+\.\d+$/.test(hostName) && hostName.indexOf(":") === -1;
+      if (isValidDomain) {
+        const domainVal = suggestRuleDomain(hostName);
+        const btnGroup = document.createElement("div");
+        btnGroup.className = "pool-pin-group";
+
+        const addVideoBtn = document.createElement("button");
+        addVideoBtn.type = "button";
+        addVideoBtn.className = "btn btn-ghost btn-xs";
+        addVideoBtn.textContent = "+视频代理";
+        addVideoBtn.title = "添加 DOMAIN-SUFFIX," + domainVal + " -> 视频高速并行";
+        addVideoBtn.addEventListener("click", function () {
+          addCustomRule("DOMAIN-SUFFIX", domainVal, "video");
+        });
+
+        const addGeneralBtn = document.createElement("button");
+        addGeneralBtn.type = "button";
+        addGeneralBtn.className = "btn btn-ghost btn-xs";
+        addGeneralBtn.textContent = "+日常代理";
+        addGeneralBtn.title = "添加 DOMAIN-SUFFIX," + domainVal + " -> 日常粘性并行";
+        addGeneralBtn.addEventListener("click", function () {
+          addCustomRule("DOMAIN-SUFFIX", domainVal, "general");
+        });
+
+        const addDirectBtn = document.createElement("button");
+        addDirectBtn.type = "button";
+        addDirectBtn.className = "btn btn-ghost btn-xs";
+        addDirectBtn.textContent = "+直连";
+        addDirectBtn.title = "添加 DOMAIN-SUFFIX," + domainVal + " -> DIRECT";
+        addDirectBtn.addEventListener("click", function () {
+          addCustomRule("DOMAIN-SUFFIX", domainVal, "direct");
+        });
+
+        btnGroup.appendChild(addVideoBtn);
+        btnGroup.appendChild(addGeneralBtn);
+        btnGroup.appendChild(addDirectBtn);
+        actTd.appendChild(btnGroup);
+      } else {
+        const dash = document.createElement("span");
+        dash.className = "hint tiny";
+        dash.textContent = "纯 IP 连接";
+        actTd.appendChild(dash);
+      }
+
+      tr.appendChild(hostTd);
+      tr.appendChild(ruleTd);
+      tr.appendChild(outTd);
+      tr.appendChild(trafficTd);
+      tr.appendChild(actTd);
+      return tr;
+    });
+    connsTbody.replaceChildren.apply(connsTbody, rows);
+  }
+
+  async function addCustomRule(type, value, target) {
+    try {
+      const res = await api("/api/rules/add", {
+        method: "POST",
+        body: JSON.stringify({ type: type, value: value, target: target })
+      });
+      customRules = Array.isArray(res.rules) ? res.rules : [];
+      renderRules();
+      showToast("已添加规则并热重载: " + value + " → " + (ruleTargetLabels[target] || target), false);
+      await refreshAll();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  async function deleteCustomRule(type, value) {
+    try {
+      const res = await api("/api/rules/delete", {
+        method: "POST",
+        body: JSON.stringify({ type: type, value: value })
+      });
+      customRules = Array.isArray(res.rules) ? res.rules : [];
+      renderRules();
+      showToast("已删除规则并热重载: " + value, false);
+      await refreshAll();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
   nodeSearchEl.addEventListener("input", renderNodes);
   filterStatusEl.addEventListener("change", renderNodes);
   nodeSortEl.addEventListener("change", renderNodes);
+
+  if (ruleForm) {
+    ruleForm.addEventListener("submit", async function (e) {
+      e.preventDefault();
+      const val = ruleValueInput.value.trim();
+      if (!val) {
+        showToast("请输入域名或关键词", true);
+        return;
+      }
+      await addCustomRule(ruleTypeInput.value, val, ruleTargetInput.value);
+      ruleValueInput.value = "";
+    });
+  }
+
+  connFilterBtns.forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      connFilterMode = btn.getAttribute("data-conn-filter") || "all";
+      connFilterBtns.forEach(function (other) {
+        other.classList.toggle("active", other === btn);
+      });
+      renderConnections();
+    });
+  });
+
+  if (connPauseBtn) {
+    connPauseBtn.addEventListener("click", function () {
+      connPaused = !connPaused;
+      connPauseBtn.textContent = connPaused ? "恢复刷新" : "暂停刷新";
+      if (!connPaused) {
+        refreshAll();
+      }
+    });
+  }
+
+  if (connSearchEl) {
+    connSearchEl.addEventListener("input", renderConnections);
+  }
 
   checkSession();
 })();
