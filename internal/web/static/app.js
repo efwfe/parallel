@@ -11,6 +11,13 @@
   const dlHistory = [];
   const maxSparkSamples = 24;
 
+  const tabTitles = {
+    overview: "实时总览",
+    nodes: "节点与调度",
+    subscription: "订阅管理",
+    settings: "策略设置"
+  };
+
   const loginView = document.getElementById("login-view");
   const appView = document.getElementById("app-view");
   const toastEl = document.getElementById("toast");
@@ -19,6 +26,7 @@
   const tokenInput = document.getElementById("token-input");
   const logoutBtn = document.getElementById("logout-btn");
 
+  const breadcrumbCurrentEl = document.getElementById("breadcrumb-current");
   const engineDot = document.getElementById("engine-dot");
   const engineBadge = document.getElementById("engine-badge");
   const navNodeCountEl = document.getElementById("nav-node-count");
@@ -26,6 +34,8 @@
   const miniUlRateEl = document.getElementById("mini-ul-rate");
   const proxyEndpointEl = document.getElementById("proxy-endpoint");
   const copyProxyBtn = document.getElementById("copy-proxy-btn");
+
+  const themeBtns = document.querySelectorAll("[data-theme-choice]");
 
   const proxyUrlCode = document.getElementById("proxy-url-code");
   const copyUrlBtn = document.getElementById("copy-url-btn");
@@ -108,7 +118,7 @@
     }
     toastTimer = setTimeout(function () {
       toastEl.classList.add("hidden");
-    }, 3500);
+    }, 3200);
   }
 
   async function api(path, options) {
@@ -167,6 +177,20 @@
       const match = panel.id === "tab-" + tabName;
       panel.classList.toggle("hidden", !match);
       panel.classList.toggle("active", match);
+    });
+    if (breadcrumbCurrentEl) {
+      breadcrumbCurrentEl.textContent = tabTitles[tabName] || "实时总览";
+    }
+  }
+
+  function applyTheme(choice) {
+    if (choice === "light" || choice === "dark") {
+      document.documentElement.setAttribute("data-theme", choice);
+    } else {
+      document.documentElement.removeAttribute("data-theme");
+    }
+    themeBtns.forEach(function (btn) {
+      btn.classList.toggle("active", btn.getAttribute("data-theme-choice") === choice);
     });
   }
 
@@ -253,7 +277,7 @@
   function renderSparkline(values) {
     const svgNS = "http://www.w3.org/2000/svg";
     const width = 220;
-    const height = 28;
+    const height = 24;
     const svg = document.createElementNS(svgNS, "svg");
     svg.setAttribute("viewBox", "0 0 " + width + " " + height);
     svg.setAttribute("preserveAspectRatio", "none");
@@ -267,19 +291,19 @@
     const stepX = width / Math.max(1, pts.length - 1);
     const coords = pts.map(function (v, idx) {
       const x = (idx * stepX).toFixed(1);
-      const y = (height - 3 - Math.min(1, v / maxVal) * (height - 6)).toFixed(1);
+      const y = (height - 2 - Math.min(1, v / maxVal) * (height - 4)).toFixed(1);
       return x + "," + y;
     });
 
     const area = document.createElementNS(svgNS, "polygon");
     area.setAttribute("points", "0," + height + " " + coords.join(" ") + " " + width + "," + height);
-    area.setAttribute("fill", "rgba(56, 189, 248, 0.16)");
+    area.setAttribute("fill", "var(--spark-fill)");
 
     const line = document.createElementNS(svgNS, "polyline");
     line.setAttribute("points", coords.join(" "));
     line.setAttribute("fill", "none");
-    line.setAttribute("stroke", "#38bdf8");
-    line.setAttribute("stroke-width", "1.8");
+    line.setAttribute("stroke", "var(--spark-stroke)");
+    line.setAttribute("stroke-width", "1.5");
     line.setAttribute("stroke-linejoin", "round");
 
     svg.appendChild(area);
@@ -287,10 +311,30 @@
     dlSparklineEl.replaceChildren(svg);
   }
 
+  function makeStatusChip(text, dotClass, mono) {
+    const wrap = document.createElement("span");
+    wrap.className = "status-inline" + (mono ? " mono num" : "");
+    const dot = document.createElement("span");
+    dot.className = "dot " + dotClass;
+    const txt = document.createElement("span");
+    txt.textContent = text;
+    wrap.appendChild(dot);
+    wrap.appendChild(txt);
+    return wrap;
+  }
+
+  function makeSubtleTag(text, mono) {
+    const span = document.createElement("span");
+    span.className = "tag-subtle" + (mono ? " mono" : "");
+    span.textContent = text;
+    return span;
+  }
+
   function renderPoolBox(listEl, modeEl, poolKey, nodes, pinnedList) {
     const isPinned = Array.isArray(pinnedList) && pinnedList.length > 0;
-    modeEl.textContent = isPinned ? "手动固定" : "自动优选";
-    modeEl.className = "badge " + (isPinned ? "badge-pool" : "badge-ok");
+    modeEl.replaceChildren(
+      makeStatusChip(isPinned ? "手动固定" : "自动优选", isPinned ? "dot-warn" : "dot-ok", false)
+    );
 
     poolResetButtons.forEach(function (btn) {
       if (btn.getAttribute("data-reset-pool") === poolKey) {
@@ -300,7 +344,7 @@
 
     if (!Array.isArray(nodes) || !nodes.length) {
       const empty = document.createElement("span");
-      empty.className = "muted tiny";
+      empty.className = "hint tiny";
       empty.textContent = "暂无活跃节点";
       listEl.replaceChildren(empty);
       return;
@@ -351,16 +395,13 @@
     }
     renderSparkline(dlHistory);
 
-    engineDot.classList.remove("online", "offline");
-    engineBadge.classList.remove("badge-ok", "badge-danger", "badge-warn");
+    engineDot.classList.remove("dot-ok", "dot-warn", "dot-danger", "dot-idle");
     if (st.mihomoRunning) {
-      engineDot.classList.add("online");
-      engineBadge.textContent = "内核运行中";
-      engineBadge.classList.add("badge-ok");
+      engineDot.classList.add("dot-ok");
+      engineBadge.textContent = "运行中";
     } else {
-      engineDot.classList.add("offline");
-      engineBadge.textContent = "内核未就绪";
-      engineBadge.classList.add("badge-danger");
+      engineDot.classList.add("dot-danger");
+      engineBadge.textContent = "未就绪";
     }
 
     latencyButtons.forEach(function (btn) {
@@ -468,7 +509,7 @@
 
       const share = totalDL > 0 ? Math.round(((item.downloadBytes || 0) / totalDL) * 100) : 0;
       const meta = document.createElement("div");
-      meta.className = "mono tiny muted";
+      meta.className = "mono tiny muted num";
       meta.textContent = item.activeConns + " 连接 · " + formatBytes(item.downloadBytes) + " (" + share + "%)";
 
       row.appendChild(nameEl);
@@ -479,13 +520,6 @@
     trafficBarsEl.replaceChildren.apply(trafficBarsEl, items);
   }
 
-  function makeBadge(text, cls) {
-    const span = document.createElement("span");
-    span.className = "badge " + cls;
-    span.textContent = text;
-    return span;
-  }
-
   function makePoolButton(label, poolKey, active, pinned, nodeName) {
     const btn = document.createElement("button");
     btn.type = "button";
@@ -493,13 +527,21 @@
     if (pinned) {
       btn.classList.add("pinned");
       btn.title = "已手动固定到该池，点击取消固定";
+      const dot = document.createElement("span");
+      dot.className = "dot dot-warn";
+      btn.appendChild(dot);
     } else if (active) {
       btn.classList.add("active");
       btn.title = "当前自动入选该池，点击手动固定";
+      const dot = document.createElement("span");
+      dot.className = "dot dot-ok";
+      btn.appendChild(dot);
     } else {
       btn.title = "点击手动固定到该池";
     }
-    btn.textContent = pinned ? label + "★" : label;
+    const textNode = document.createElement("span");
+    textNode.textContent = label;
+    btn.appendChild(textNode);
     btn.addEventListener("click", function () {
       togglePoolPin(poolKey, nodeName);
     });
@@ -607,12 +649,12 @@
       nameTd.appendChild(nameWrap);
 
       const regionTd = document.createElement("td");
-      regionTd.appendChild(makeBadge(n.region || "OTHER", "badge-pool"));
+      regionTd.appendChild(makeSubtleTag(n.region || "OTHER", true));
 
       const poolsTd = document.createElement("td");
       if (n.disabled) {
         const dash = document.createElement("span");
-        dash.className = "muted tiny";
+        dash.className = "hint tiny";
         dash.textContent = "已禁用";
         poolsTd.appendChild(dash);
       } else {
@@ -625,38 +667,35 @@
       }
 
       const latTd = document.createElement("td");
-      latTd.className = "mono";
       const latWrap = document.createElement("div");
       latWrap.className = "metric-pair";
       if (n.latencyMs > 0) {
-        latWrap.appendChild(makeBadge(n.latencyMs + " ms", n.latencyMs < 150 ? "badge-ok" : "badge-warn"));
+        const latDot = n.latencyMs < 150 ? "dot-ok" : "dot-warn";
+        latWrap.appendChild(makeStatusChip(n.latencyMs + "ms", latDot, true));
         if (n.latencyJitterMs && n.latencyJitterMs > 0) {
           const jitter = Math.round(n.latencyJitterMs);
-          const jitterCls = jitter > 300 ? "badge-danger" : (jitter > 120 ? "badge-warn" : "badge-ok");
-          latWrap.appendChild(makeBadge("±" + jitter + "ms", jitterCls));
+          const jitterDot = jitter > 300 ? "dot-danger" : (jitter > 120 ? "dot-warn" : "dot-ok");
+          latWrap.appendChild(makeStatusChip("±" + jitter + "ms", jitterDot, true));
         }
       } else if (n.latencyMs < 0) {
-        latWrap.appendChild(makeBadge("超时", "badge-danger"));
+        latWrap.appendChild(makeStatusChip("超时", "dot-danger", true));
       } else {
-        const untest = document.createElement("span");
-        untest.className = "muted small";
-        untest.textContent = "未测";
-        latWrap.appendChild(untest);
+        latWrap.appendChild(makeStatusChip("未测", "dot-idle", false));
       }
       latTd.appendChild(latWrap);
 
       const speedTd = document.createElement("td");
-      speedTd.className = "mono";
+      speedTd.className = "mono num";
       speedTd.textContent = n.speedMbps > 0 ? n.speedMbps.toFixed(1) + " Mbps" : "-";
 
       const unlockTd = document.createElement("td");
       const unlockWrap = document.createElement("div");
       unlockWrap.className = "metric-pair";
-      if (n.unlockNetflix) unlockWrap.appendChild(makeBadge("NF", "badge-ok"));
-      if (n.unlockDisney) unlockWrap.appendChild(makeBadge("D+", "badge-ok"));
+      if (n.unlockNetflix) unlockWrap.appendChild(makeSubtleTag("NF", true));
+      if (n.unlockDisney) unlockWrap.appendChild(makeSubtleTag("D+", true));
       if (!n.unlockNetflix && !n.unlockDisney) {
         const dash = document.createElement("span");
-        dash.className = "muted";
+        dash.className = "hint";
         dash.textContent = "-";
         unlockWrap.appendChild(dash);
       }
@@ -669,7 +708,7 @@
       const track = document.createElement("span");
       track.className = "switch-track";
       const label = document.createElement("span");
-      label.textContent = n.disabled ? "已禁用" : "启用中";
+      label.textContent = n.disabled ? "已禁用" : "启用";
       toggleBtn.appendChild(track);
       toggleBtn.appendChild(label);
       toggleBtn.addEventListener("click", function () {
@@ -739,6 +778,12 @@
   navItems.forEach(function (btn) {
     btn.addEventListener("click", function () {
       switchTab(btn.getAttribute("data-tab"));
+    });
+  });
+
+  themeBtns.forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      applyTheme(btn.getAttribute("data-theme-choice") || "auto");
     });
   });
 
