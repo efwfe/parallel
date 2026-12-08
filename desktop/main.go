@@ -113,10 +113,10 @@ func main() {
 					},
 				},
 				{
-					Label:    "代理入口: " + proxyAddr,
-					Subtitle: "点击复制地址",
+					Label:    "复制代理入口地址",
+					Subtitle: proxyAddr,
 					Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-						mygo.Clipboard.WriteText(proxyAddr)
+						mygo.Clipboard.WriteText(svc.ProxyAddr())
 					},
 				},
 				mygo.Separator(),

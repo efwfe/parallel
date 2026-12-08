@@ -70,10 +70,14 @@ func GenerateConfigWithPrev(state config.AppState, prev PoolSnapshot, proxyPort 
 		settings = config.DefaultSettings()
 	}
 
+	effectivePort := settings.EffectiveProxyPort(proxyPort)
+	bindAddr := settings.EffectiveProxyHost()
+	allowLan := bindAddr != "127.0.0.1" && bindAddr != "::1"
+
 	doc := map[string]any{
-		"mixed-port":          proxyPort,
-		"allow-lan":           true,
-		"bind-address":        "*",
+		"mixed-port":          effectivePort,
+		"allow-lan":           allowLan,
+		"bind-address":        bindAddr,
 		"mode":                "rule",
 		"log-level":           "warning",
 		"external-controller": controllerAddr,

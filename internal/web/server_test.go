@@ -435,3 +435,66 @@ func TestDesktopModeLoopbackAutoSession(t *testing.T) {
 		t.Fatalf("expected 202 with CSRF token in desktop mode, got %d", csrfResp.StatusCode)
 	}
 }
+
+func TestUpdateSettingsProxyHostAndPort(t *testing.T) {
+	const token = "settings-proxy-test-token-1234"
+	ts, _ := newTestServer(t, token)
+
+	doBearer := func(method, path, body string) *http.Response {
+		var r io.Reader
+		if body != "" {
+			r = strings.NewReader(body)
+		}
+		req, err := http.NewRequest(method, ts.URL+path, r)
+		if err != nil {
+			t.Fatalf("NewRequest %s %s: %v", method, path, err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("Do %s %s: %v", method, path, err)
+		}
+		return resp
+	}
+
+	// 1. Reject invalid proxyHost.
+	badHost := doBearer(http.MethodPost, "/api/settings", `{"preferredRegion":"HK","videoPoolSize":4,"generalPoolSize":6,"autoRefreshHours":12,"proxyHost":"not an ip","proxyPort":7890}`)
+	badHost.Body.Close()
+	if badHost.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid proxyHost, got %d", badHost.StatusCode)
+	}
+
+	// 2. Reject reserved internal port conflict (9091).
+	badPort := doBearer(http.MethodPost, "/api/settings", `{"preferredRegion":"HK","videoPoolSize":4,"generalPoolSize":6,"autoRefreshHours":12,"proxyHost":"127.0.0.1","proxyPort":9091}`)
+	badPort.Body.Close()
+	if badPort.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for conflicting proxyPort 9091, got %d", badPort.StatusCode)
+	}
+
+	// 3. Persist valid host and port and verify via GET /api/status.
+	okResp := doBearer(http.MethodPost, "/api/settings", `{"preferredRegion":"HK","videoPoolSize":4,"generalPoolSize":6,"autoRefreshHours":12,"proxyHost":"127.0.0.1","proxyPort":10808}`)
+	okResp.Body.Close()
+	if okResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 updating proxyHost/proxyPort, got %d", okResp.StatusCode)
+	}
+
+	stResp := doBearer(http.MethodGet, "/api/status", "")
+	defer stResp.Body.Close()
+	var st struct {
+		ProxyHost string `json:"proxyHost"`
+		ProxyPort int    `json:"proxyPort"`
+		Settings  struct {
+			ProxyHost string `json:"proxyHost"`
+			ProxyPort int    `json:"proxyPort"`
+		} `json:"settings"`
+	}
+	if err := json.NewDecoder(stResp.Body).Decode(&st); err != nil {
+		t.Fatalf("decode /api/status: %v", err)
+	}
+	if st.ProxyHost != "127.0.0.1" || st.ProxyPort != 10808 || st.Settings.ProxyHost != "127.0.0.1" || st.Settings.ProxyPort != 10808 {
+		t.Fatalf("unexpected /api/status proxy endpoint: %+v", st)
+	}
+}

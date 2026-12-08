@@ -377,3 +377,71 @@ func TestVideoPoolExcludesHighJitterOutliers(t *testing.T) {
 		t.Fatalf("expected VideoPool to exclude Jittery-Node, got %+v", pool.VideoPool)
 	}
 }
+
+func TestGenerateConfigCustomProxyHostAndPort(t *testing.T) {
+	cases := []struct {
+		name         string
+		host         string
+		port         int
+		wantBind     string
+		wantPort     int
+		wantAllowLan bool
+	}{
+		{
+			name:         "loopback only",
+			host:         "127.0.0.1",
+			port:         10808,
+			wantBind:     "127.0.0.1",
+			wantPort:     10808,
+			wantAllowLan: false,
+		},
+		{
+			name:         "specific lan ip",
+			host:         "192.168.1.50",
+			port:         8899,
+			wantBind:     "192.168.1.50",
+			wantPort:     8899,
+			wantAllowLan: true,
+		},
+		{
+			name:         "defaults fallback",
+			host:         "",
+			port:         0,
+			wantBind:     "*",
+			wantPort:     7890,
+			wantAllowLan: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			settings := config.DefaultSettings()
+			settings.ProxyHost = tc.host
+			settings.ProxyPort = tc.port
+			state := config.AppState{
+				Settings: settings,
+			}
+			out, _, err := GenerateConfig(state, 7890, "127.0.0.1:9091", "sec", 17891)
+			if err != nil {
+				t.Fatalf("GenerateConfig failed: %v", err)
+			}
+			var parsed struct {
+				MixedPort   int    `yaml:"mixed-port"`
+				BindAddress string `yaml:"bind-address"`
+				AllowLan    bool   `yaml:"allow-lan"`
+			}
+			if err := yaml.Unmarshal(out, &parsed); err != nil {
+				t.Fatalf("yaml.Unmarshal failed: %v", err)
+			}
+			if parsed.MixedPort != tc.wantPort {
+				t.Errorf("mixed-port = %d, want %d", parsed.MixedPort, tc.wantPort)
+			}
+			if parsed.BindAddress != tc.wantBind {
+				t.Errorf("bind-address = %q, want %q", parsed.BindAddress, tc.wantBind)
+			}
+			if parsed.AllowLan != tc.wantAllowLan {
+				t.Errorf("allow-lan = %v, want %v", parsed.AllowLan, tc.wantAllowLan)
+			}
+		})
+	}
+}

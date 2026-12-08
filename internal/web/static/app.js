@@ -87,6 +87,8 @@
   const videoPoolSizeInput = document.getElementById("video-pool-size");
   const generalPoolSizeInput = document.getElementById("general-pool-size");
   const autoRefreshHoursInput = document.getElementById("auto-refresh-hours");
+  const proxyHostInput = document.getElementById("proxy-host");
+  const proxyPortInput = document.getElementById("proxy-port");
   const proxyUserInput = document.getElementById("proxy-user");
   const proxyPassInput = document.getElementById("proxy-pass");
   const resetAllOverridesBtn = document.getElementById("reset-all-overrides-btn");
@@ -313,9 +315,18 @@
     listEl.replaceChildren.apply(listEl, chips);
   }
 
+  function formatProxyAddress(proxyHost, proxyPort) {
+    const rawHost = (proxyHost || "").trim();
+    const isWildcard = !rawHost || rawHost === "*" || rawHost === "0.0.0.0" || rawHost === "::";
+    let host = isWildcard ? (window.location.hostname || "127.0.0.1") : rawHost;
+    if (host.indexOf(":") !== -1 && host[0] !== "[") {
+      host = "[" + host + "]";
+    }
+    return host + ":" + proxyPort;
+  }
+
   function renderStatus(st) {
-    const host = window.location.hostname || "127.0.0.1";
-    currentProxyAddress = host + ":" + st.proxyPort;
+    currentProxyAddress = formatProxyAddress(st.proxyHost, st.proxyPort);
     proxyEndpointEl.textContent = currentProxyAddress;
     proxyUrlCode.textContent = "http://" + currentProxyAddress;
 
@@ -397,6 +408,8 @@
         videoPoolSizeInput.value = String(st.settings.videoPoolSize || 4);
         generalPoolSizeInput.value = String(st.settings.generalPoolSize || 6);
         autoRefreshHoursInput.value = String(st.settings.autoRefreshHours ?? 12);
+        proxyHostInput.value = st.settings.proxyHost || st.proxyHost || "*";
+        proxyPortInput.value = String(st.settings.proxyPort || st.proxyPort || 7890);
         proxyUserInput.value = st.settings.proxyUser || "";
         proxyPassInput.value = "";
         proxyPassInput.placeholder = st.settings.proxyPassSet ? "已设置密码（留空保持不变）" : "设置或修改代理密码";
@@ -856,6 +869,8 @@
           videoPoolSize: Number(videoPoolSizeInput.value),
           generalPoolSize: Number(generalPoolSizeInput.value),
           autoRefreshHours: Number(autoRefreshHoursInput.value),
+          proxyHost: proxyHostInput.value.trim(),
+          proxyPort: Number(proxyPortInput.value),
           proxyUser: proxyUserInput.value.trim(),
           proxyPass: proxyPassInput.value
         })

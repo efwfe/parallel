@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -106,11 +107,13 @@ func GenerateRandomHex(numBytes int) (string, error) {
 	return hex.EncodeToString(buf), nil
 }
 
-// Settings controls parallel pool sizing, preferred region, and proxy authentication.
+// Settings controls parallel pool sizing, preferred region, proxy endpoint, and proxy authentication.
 type Settings struct {
 	PreferredRegion  string `json:"preferredRegion"`
 	VideoPoolSize    int    `json:"videoPoolSize"`
 	GeneralPoolSize  int    `json:"generalPoolSize"`
+	ProxyHost        string `json:"proxyHost,omitempty"`
+	ProxyPort        int    `json:"proxyPort,omitempty"`
 	ProxyUser        string `json:"proxyUser"`
 	ProxyPass        string `json:"proxyPass"`
 	AutoRefreshHours int    `json:"autoRefreshHours"`
@@ -154,6 +157,22 @@ func (s *Settings) ValidateAndNormalize() error {
 		s.AutoRefreshHours = 720
 	}
 
+	s.ProxyHost = strings.TrimSpace(s.ProxyHost)
+	if strings.EqualFold(s.ProxyHost, "localhost") {
+		s.ProxyHost = "127.0.0.1"
+	}
+	if s.ProxyHost != "" && s.ProxyHost != "*" && s.ProxyHost != "0.0.0.0" && s.ProxyHost != "::" {
+		ip := net.ParseIP(s.ProxyHost)
+		if ip == nil {
+			return fmt.Errorf("invalid proxyHost %q: must be *, 0.0.0.0, ::, localhost, or a valid IP", s.ProxyHost)
+		}
+		s.ProxyHost = ip.String()
+	}
+
+	if s.ProxyPort < 0 || s.ProxyPort > 65535 {
+		return fmt.Errorf("invalid proxyPort %d: must be between 1 and 65535", s.ProxyPort)
+	}
+
 	s.ProxyUser = strings.TrimSpace(s.ProxyUser)
 	s.ProxyPass = strings.TrimSpace(s.ProxyPass)
 	if (s.ProxyUser != "" && s.ProxyPass == "") || (s.ProxyUser == "" && s.ProxyPass != "") {
@@ -163,6 +182,23 @@ func (s *Settings) ValidateAndNormalize() error {
 		return errors.New("proxy credentials must not contain ':' or newline characters")
 	}
 	return nil
+}
+
+// EffectiveProxyHost returns the configured mihomo bind-address, defaulting to "*".
+func (s Settings) EffectiveProxyHost() string {
+	host := strings.TrimSpace(s.ProxyHost)
+	if host == "" {
+		return "*"
+	}
+	return host
+}
+
+// EffectiveProxyPort returns the configured proxy port, or fallback if unset.
+func (s Settings) EffectiveProxyPort(fallback int) int {
+	if s.ProxyPort > 0 {
+		return s.ProxyPort
+	}
+	return fallback
 }
 
 // NodeMetric stores health, throughput, unlock status, and enable state for one proxy node.

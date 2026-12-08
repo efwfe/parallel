@@ -351,6 +351,19 @@
               <input id="auto-refresh-hours" type="number" min="0" max="720" value="12">
             </div>
             <div class="field">
+              <label for="proxy-host">代理监听地址 (Host)</label>
+              <input id="proxy-host" type="text" list="proxy-host-presets" autocomplete="off" placeholder="* 表示监听所有网卡，或填 127.0.0.1 / 局域网 IP">
+              <datalist id="proxy-host-presets">
+                <option value="*"></option>
+                <option value="0.0.0.0"></option>
+                <option value="127.0.0.1"></option>
+              </datalist>
+            </div>
+            <div class="field">
+              <label for="proxy-port">代理监听端口 (Port)</label>
+              <input id="proxy-port" type="number" min="1" max="65535" value="7890">
+            </div>
+            <div class="field">
               <label for="proxy-user">代理账号（可选，留空免密）</label>
               <input id="proxy-user" type="text" autocomplete="off" placeholder="留空表示局域网免密">
             </div>

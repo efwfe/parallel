@@ -192,7 +192,12 @@ jobs:
           PYEOF
 
           codesign --force --deep --sign - "$APP_DIR"
-          hdiutil create -volname "Parallel" -srcfolder "$APP_DIR" -ov -format UDZO "dist/parallel-desktop-darwin-${{ matrix.arch }}.dmg"
+          DMG_STAGE="dist/dmg-stage"
+          rm -rf "$DMG_STAGE"
+          mkdir -p "$DMG_STAGE"
+          cp -R "$APP_DIR" "$DMG_STAGE/Parallel.app"
+          ln -s /Applications "$DMG_STAGE/Applications"
+          hdiutil create -volname "Parallel" -srcfolder "$DMG_STAGE" -ov -format UDZO "dist/parallel-desktop-darwin-${{ matrix.arch }}.dmg"
 
       - uses: actions/upload-artifact@v4
         with:

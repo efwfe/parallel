@@ -40,14 +40,15 @@ type Options struct {
 
 // Service owns the running mihomo engine, prober, and web dashboard HTTP server.
 type Service struct {
-	ctx       context.Context
-	cancel    context.CancelFunc
-	httpSrv   *http.Server
-	mgrDone   chan struct{}
-	prober    *probe.Prober
-	webURL    string
-	proxyAddr string
-	logger    *slog.Logger
+	ctx              context.Context
+	cancel           context.CancelFunc
+	httpSrv          *http.Server
+	mgrDone          chan struct{}
+	prober           *probe.Prober
+	store            *config.Store
+	defaultProxyPort int
+	webURL           string
+	logger           *slog.Logger
 
 	stopOnce sync.Once
 }
@@ -124,14 +125,15 @@ func Start(parentCtx context.Context, opts Options) (*Service, error) {
 	}
 
 	svc := &Service{
-		ctx:       ctx,
-		cancel:    cancel,
-		httpSrv:   httpSrv,
-		mgrDone:   mgrDone,
-		prober:    prober,
-		webURL:    "http://" + webHost,
-		proxyAddr: fmt.Sprintf("127.0.0.1:%d", env.ProxyPort),
-		logger:    logger,
+		ctx:              ctx,
+		cancel:           cancel,
+		httpSrv:          httpSrv,
+		mgrDone:          mgrDone,
+		prober:           prober,
+		store:            store,
+		defaultProxyPort: env.ProxyPort,
+		webURL:           "http://" + webHost,
+		logger:           logger,
 	}
 
 	go func() {
@@ -155,9 +157,15 @@ func (s *Service) WebURL() string {
 	return s.webURL
 }
 
-// ProxyAddr returns the mixed HTTP/SOCKS5 proxy listen address.
+// ProxyAddr returns the current connectable mixed HTTP/SOCKS5 proxy address.
 func (s *Service) ProxyAddr() string {
-	return s.proxyAddr
+	settings := s.store.Snapshot().Settings
+	host := settings.EffectiveProxyHost()
+	if host == "*" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	port := settings.EffectiveProxyPort(s.defaultProxyPort)
+	return net.JoinHostPort(host, fmt.Sprintf("%d", port))
 }
 
 // TriggerLatencyTest launches an asynchronous all-node latency probe.

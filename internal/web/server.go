@@ -7,6 +7,7 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -98,6 +99,7 @@ type Server struct {
 	mgr          *mihomo.Manager
 	prober       *probe.Prober
 	proxyPort    int
+	webPort      int
 	adminDigest  [32]byte
 	cookieSecure bool
 	desktopMode  bool
@@ -137,6 +139,7 @@ func NewServer(
 		mgr:          mgr,
 		prober:       prober,
 		proxyPort:    env.ProxyPort,
+		webPort:      env.WebPort,
 		adminDigest:  sha256.Sum256([]byte(env.AdminToken)),
 		cookieSecure: env.CookieSecure,
 		desktopMode:  env.DesktopMode,
@@ -493,9 +496,13 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, _ sessionE
 		}
 	}
 
+	effectivePort := state.Settings.EffectiveProxyPort(s.proxyPort)
+	effectiveHost := state.Settings.EffectiveProxyHost()
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"mihomoRunning":  s.mgr.IsRunning(),
-		"proxyPort":      s.proxyPort,
+		"proxyHost":      effectiveHost,
+		"proxyPort":      effectivePort,
 		"latencyTesting": s.prober.IsLatencyTesting(),
 		"speedTesting":   s.prober.IsSpeedTesting(),
 		"nodeCount":      len(state.RawProxies),
@@ -513,6 +520,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, _ sessionE
 			"preferredRegion":  state.Settings.PreferredRegion,
 			"videoPoolSize":    state.Settings.VideoPoolSize,
 			"generalPoolSize":  state.Settings.GeneralPoolSize,
+			"proxyHost":        effectiveHost,
+			"proxyPort":        effectivePort,
 			"proxyUser":        state.Settings.ProxyUser,
 			"proxyPassSet":     state.Settings.ProxyPass != "",
 			"autoRefreshHours": state.Settings.AutoRefreshHours,
@@ -769,6 +778,10 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request, _ 
 	if strings.TrimSpace(req.ProxyUser) != "" && strings.TrimSpace(req.ProxyPass) == "" && current.ProxyPass != "" {
 		req.ProxyPass = current.ProxyPass
 	}
+	if req.ProxyPort > 0 && (req.ProxyPort == s.webPort || req.ProxyPort == 9091 || req.ProxyPort == 17891) {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("proxyPort %d conflicts with reserved service port", req.ProxyPort))
+		return
+	}
 
 	if err := s.store.UpdateSettings(req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -904,6 +917,8 @@ func (s *Server) buildSchedulePayload(includeOK bool, state config.AppState, poo
 			"preferredRegion":  state.Settings.PreferredRegion,
 			"videoPoolSize":    state.Settings.VideoPoolSize,
 			"generalPoolSize":  state.Settings.GeneralPoolSize,
+			"proxyHost":        state.Settings.EffectiveProxyHost(),
+			"proxyPort":        state.Settings.EffectiveProxyPort(s.proxyPort),
 			"proxyUser":        state.Settings.ProxyUser,
 			"proxyPassSet":     state.Settings.ProxyPass != "",
 			"autoRefreshHours": state.Settings.AutoRefreshHours,
