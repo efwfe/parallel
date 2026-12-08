@@ -110,6 +110,7 @@ func GenerateRandomHex(numBytes int) (string, error) {
 
 // Settings controls parallel pool sizing, preferred region, proxy endpoint, and proxy authentication.
 type Settings struct {
+	RoutingMode      string `json:"routingMode,omitempty"`
 	PreferredRegion  string `json:"preferredRegion"`
 	VideoPoolSize    int    `json:"videoPoolSize"`
 	GeneralPoolSize  int    `json:"generalPoolSize"`
@@ -123,6 +124,7 @@ type Settings struct {
 // DefaultSettings returns sensible defaults for daily browsing and streaming.
 func DefaultSettings() Settings {
 	return Settings{
+		RoutingMode:      "rule",
 		PreferredRegion:  "HK",
 		VideoPoolSize:    4,
 		GeneralPoolSize:  6,
@@ -132,6 +134,14 @@ func DefaultSettings() Settings {
 
 // ValidateAndNormalize checks bounds and applies defaults to Settings.
 func (s *Settings) ValidateAndNormalize() error {
+	s.RoutingMode = strings.ToLower(strings.TrimSpace(s.RoutingMode))
+	if s.RoutingMode == "" {
+		s.RoutingMode = "rule"
+	}
+	if s.RoutingMode != "rule" && s.RoutingMode != "global" {
+		return fmt.Errorf("unsupported routingMode %q: must be rule or global", s.RoutingMode)
+	}
+
 	s.PreferredRegion = strings.ToUpper(strings.TrimSpace(s.PreferredRegion))
 	if s.PreferredRegion == "" {
 		s.PreferredRegion = "HK"

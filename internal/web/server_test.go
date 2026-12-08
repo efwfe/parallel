@@ -624,3 +624,71 @@ func TestCustomRulesAndConnectionsAPI(t *testing.T) {
 		t.Fatalf("expected empty rules after delete, got status=%d body=%+v", listResp.StatusCode, listBody)
 	}
 }
+
+func TestRoutingModeSwitchAPI(t *testing.T) {
+	const token = "routing-mode-test-token-1234"
+	ts, _ := newTestServer(t, token)
+
+	doBearer := func(method, path, body string) *http.Response {
+		var r io.Reader
+		if body != "" {
+			r = strings.NewReader(body)
+		}
+		req, err := http.NewRequest(method, ts.URL+path, r)
+		if err != nil {
+			t.Fatalf("NewRequest %s %s: %v", method, path, err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("Do %s %s: %v", method, path, err)
+		}
+		return resp
+	}
+
+	// 1. Invalid mode must be rejected with 400.
+	badMode := doBearer(http.MethodPost, "/api/mode", `{"routingMode":"direct"}`)
+	badMode.Body.Close()
+	if badMode.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid routingMode, got %d", badMode.StatusCode)
+	}
+
+	// 2. Switch to global mode and verify /api/status.
+	globalResp := doBearer(http.MethodPost, "/api/mode", `{"routingMode":"global"}`)
+	var modeOut struct {
+		OK          bool   `json:"ok"`
+		RoutingMode string `json:"routingMode"`
+	}
+	if err := json.NewDecoder(globalResp.Body).Decode(&modeOut); err != nil {
+		t.Fatalf("decode global mode response: %v", err)
+	}
+	globalResp.Body.Close()
+	if globalResp.StatusCode != http.StatusOK || !modeOut.OK || modeOut.RoutingMode != "global" {
+		t.Fatalf("unexpected global mode response: status=%d body=%+v", globalResp.StatusCode, modeOut)
+	}
+
+	stResp := doBearer(http.MethodGet, "/api/status", "")
+	var st struct {
+		RoutingMode string `json:"routingMode"`
+		Settings    struct {
+			RoutingMode string `json:"routingMode"`
+		} `json:"settings"`
+	}
+	if err := json.NewDecoder(stResp.Body).Decode(&st); err != nil {
+		t.Fatalf("decode /api/status: %v", err)
+	}
+	stResp.Body.Close()
+	if st.RoutingMode != "global" || st.Settings.RoutingMode != "global" {
+		t.Fatalf("expected routingMode global in /api/status, got %+v", st)
+	}
+
+	// 3. Switch back to rule mode.
+	ruleResp := doBearer(http.MethodPost, "/api/mode", `{"routingMode":"rule"}`)
+	ruleResp.Body.Close()
+	if ruleResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 switching back to rule mode, got %d", ruleResp.StatusCode)
+	}
+}

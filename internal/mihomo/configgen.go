@@ -244,6 +244,7 @@ func GenerateConfigWithPrev(state config.AppState, prev PoolSnapshot, proxyPort 
 		},
 	}
 	rules := []string{
+		"IP-CIDR,10.10.10.0/24,DIRECT,no-resolve",
 		"GEOIP,LAN,DIRECT,no-resolve",
 		"GEOSITE,private,DIRECT",
 	}
@@ -267,9 +268,13 @@ func GenerateConfigWithPrev(state config.AppState, prev PoolSnapshot, proxyPort 
 		}
 		rules = append(rules, fmt.Sprintf("%s,%s,%s", cr.Type, cr.Value, target))
 	}
+	if settings.RoutingMode != "global" {
+		rules = append(rules,
+			"GEOSITE,cn,DIRECT",
+			"GEOIP,CN,DIRECT,no-resolve",
+		)
+	}
 	rules = append(rules,
-		"GEOSITE,cn,DIRECT",
-		"GEOIP,CN,DIRECT,no-resolve",
 		"GEOSITE,youtube,"+GroupVideo,
 		"DOMAIN-SUFFIX,googlevideo.com,"+GroupVideo,
 		"GEOSITE,twitch,"+GroupVideo,

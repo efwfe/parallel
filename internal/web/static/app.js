@@ -47,6 +47,7 @@
   const proxyEndpointEl = document.getElementById("proxy-endpoint");
   const copyProxyBtn = document.getElementById("copy-proxy-btn");
 
+  const routingModeBtns = document.querySelectorAll("[data-routing-mode]");
   const themeBtns = document.querySelectorAll("[data-theme-choice]");
 
   const proxyUrlCode = document.getElementById("proxy-url-code");
@@ -106,6 +107,7 @@
   const rebalanceBtn = document.getElementById("rebalance-btn");
 
   const settingsForm = document.getElementById("settings-form");
+  const routingModeInput = document.getElementById("routing-mode");
   const prefRegionInput = document.getElementById("pref-region");
   const videoPoolSizeInput = document.getElementById("video-pool-size");
   const generalPoolSizeInput = document.getElementById("general-pool-size");
@@ -489,9 +491,20 @@
       subUpdatedTextEl.textContent = "--";
     }
 
+    const currentMode = (st.routingMode || (st.settings && st.settings.routingMode) || "rule");
+    routingModeBtns.forEach(function (btn) {
+      btn.classList.toggle("active", btn.getAttribute("data-routing-mode") === currentMode);
+    });
+    if (routingModeInput && document.activeElement !== routingModeInput) {
+      routingModeInput.value = currentMode;
+    }
+
     if (st.settings) {
       kpiRegionEl.textContent = st.settings.preferredRegion || "HK";
       if (!settingsLoaded) {
+        if (routingModeInput) {
+          routingModeInput.value = currentMode;
+        }
         prefRegionInput.value = st.settings.preferredRegion || "HK";
         videoPoolSizeInput.value = String(st.settings.videoPoolSize || 4);
         generalPoolSizeInput.value = String(st.settings.generalPoolSize || 6);
@@ -965,6 +978,7 @@
       await api("/api/settings", {
         method: "POST",
         body: JSON.stringify({
+          routingMode: routingModeInput ? routingModeInput.value : "rule",
           preferredRegion: prefRegionInput.value,
           videoPoolSize: Number(videoPoolSizeInput.value),
           generalPoolSize: Number(generalPoolSizeInput.value),
@@ -1242,6 +1256,23 @@
   if (connSearchEl) {
     connSearchEl.addEventListener("input", renderConnections);
   }
+
+  routingModeBtns.forEach(function (btn) {
+    btn.addEventListener("click", async function () {
+      const mode = btn.getAttribute("data-routing-mode") || "rule";
+      try {
+        await api("/api/mode", {
+          method: "POST",
+          body: JSON.stringify({ routingMode: mode })
+        });
+        settingsLoaded = false;
+        showToast(mode === "global" ? "已切换为全局模式（仅本地与 10.10.10.x 直连）" : "已切换为规则模式（本地与国内直连）", false);
+        await refreshAll();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+  });
 
   checkSession();
 })();

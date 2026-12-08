@@ -99,6 +99,10 @@
           </div>
         </div>
         <div class="topbar-right">
+          <div class="segmented" role="group" aria-label="代理模式">
+            <button type="button" class="seg-btn active" data-routing-mode="rule">规则</button>
+            <button type="button" class="seg-btn" data-routing-mode="global">全局</button>
+          </div>
           <div class="segmented" role="group" aria-label="界面主题">
             <button type="button" class="seg-btn active" data-theme-choice="auto">自动</button>
             <button type="button" class="seg-btn" data-theme-choice="light">浅色</button>
@@ -416,6 +420,13 @@
               <span class="muted small">保存后自动重新计算三池并发并热重载 mihomo 内核</span>
             </div>
             <form id="settings-form" class="settings-grid">
+              <div class="field">
+                <label for="routing-mode">代理模式</label>
+                <select id="routing-mode">
+                  <option value="rule">规则模式（本地与国内直连）</option>
+                  <option value="global">全局模式（仅本地与 10.10.10.x 直连）</option>
+                </select>
+              </div>
               <div class="field">
                 <label for="pref-region">优先地区（视频 / 流媒体）</label>
                 <select id="pref-region">

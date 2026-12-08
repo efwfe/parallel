@@ -184,6 +184,7 @@ func NewServer(
 	mux.HandleFunc("/api/probe/latency", s.requireAuth(true, s.handleProbeLatency))
 	mux.HandleFunc("/api/probe/speed", s.requireAuth(true, s.handleProbeSpeed))
 	mux.HandleFunc("/api/settings", s.requireAuth(true, s.handleUpdateSettings))
+	mux.HandleFunc("/api/mode", s.requireAuth(true, s.handleSetMode))
 	mux.HandleFunc("/api/schedule", s.requireAuth(false, s.handleGetSchedule))
 	mux.HandleFunc("/api/schedule/pools", s.requireAuth(true, s.handleSetSchedulePools))
 	mux.HandleFunc("/api/schedule/reset", s.requireAuth(true, s.handleResetSchedule))
@@ -525,9 +526,14 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, _ sessionE
 
 	effectivePort := state.Settings.EffectiveProxyPort(s.proxyPort)
 	effectiveHost := state.Settings.EffectiveProxyHost()
+	routingMode := state.Settings.RoutingMode
+	if routingMode == "" {
+		routingMode = "rule"
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"mihomoRunning":  s.mgr.IsRunning(),
+		"routingMode":    routingMode,
 		"proxyHost":      effectiveHost,
 		"proxyPort":      effectivePort,
 		"latencyTesting": s.prober.IsLatencyTesting(),
@@ -545,6 +551,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, _ sessionE
 			"updatedAt": state.Subscription.UpdatedAt,
 		},
 		"settings": map[string]any{
+			"routingMode":      routingMode,
 			"preferredRegion":  state.Settings.PreferredRegion,
 			"videoPoolSize":    state.Settings.VideoPoolSize,
 			"generalPoolSize":  state.Settings.GeneralPoolSize,
@@ -803,6 +810,9 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request, _ 
 	}
 
 	current := s.store.Snapshot().Settings
+	if strings.TrimSpace(req.RoutingMode) == "" {
+		req.RoutingMode = current.RoutingMode
+	}
 	if strings.TrimSpace(req.ProxyUser) != "" && strings.TrimSpace(req.ProxyPass) == "" && current.ProxyPass != "" {
 		req.ProxyPass = current.ProxyPass
 	}
@@ -821,6 +831,44 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request, _ 
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleSetMode(w http.ResponseWriter, r *http.Request, _ sessionEntry) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req struct {
+		RoutingMode string `json:"routingMode"`
+	}
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if strings.TrimSpace(req.RoutingMode) == "" {
+		writeError(w, http.StatusBadRequest, "routingMode is required")
+		return
+	}
+
+	next := s.store.Snapshot().Settings
+	next.RoutingMode = req.RoutingMode
+	if err := next.ValidateAndNormalize(); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.store.UpdateSettings(next); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.prober.ApplyConfig(r.Context()); err != nil {
+		s.logger.Error("reload config after routingMode update failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to reload proxy config")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"routingMode": next.RoutingMode,
+	})
 }
 
 func (s *Server) handleGetSchedule(w http.ResponseWriter, r *http.Request, _ sessionEntry) {
@@ -942,6 +990,7 @@ func (s *Server) buildSchedulePayload(includeOK bool, state config.AppState, poo
 			"general":   modeOf(state.PoolOverrides.General),
 		},
 		"settings": map[string]any{
+			"routingMode":      state.Settings.RoutingMode,
 			"preferredRegion":  state.Settings.PreferredRegion,
 			"videoPoolSize":    state.Settings.VideoPoolSize,
 			"generalPoolSize":  state.Settings.GeneralPoolSize,

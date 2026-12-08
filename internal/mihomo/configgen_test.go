@@ -505,3 +505,82 @@ func TestGenerateConfigCustomRulesPrecedence(t *testing.T) {
 		}
 	}
 }
+
+func TestGenerateConfigGlobalMode(t *testing.T) {
+	baseProxies := []map[string]any{
+		{"name": "HK-1", "type": "vless", "server": "hk1.example.com", "port": 443},
+	}
+	baseMetrics := map[string]*config.NodeMetric{
+		"HK-1": {Name: "HK-1", Region: "HK", LatencyMs: 40, SpeedMbps: 100},
+	}
+
+	contains := func(list []string, target string) bool {
+		for _, item := range list {
+			if item == target {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. Global mode bypasses local networks + 10.10.10.0/24 and skips CN direct rules.
+	globalSettings := config.DefaultSettings()
+	globalSettings.RoutingMode = "global"
+	globalOut, _, err := GenerateConfig(config.AppState{
+		Settings:   globalSettings,
+		RawProxies: baseProxies,
+		Metrics:    baseMetrics,
+	}, 7890, "127.0.0.1:9091", "sec", 17891)
+	if err != nil {
+		t.Fatalf("GenerateConfig global failed: %v", err)
+	}
+	var globalParsed struct {
+		Rules []string `yaml:"rules"`
+	}
+	if err := yaml.Unmarshal(globalOut, &globalParsed); err != nil {
+		t.Fatalf("yaml.Unmarshal global failed: %v", err)
+	}
+
+	for _, want := range []string{
+		"IP-CIDR,10.10.10.0/24,DIRECT,no-resolve",
+		"GEOIP,LAN,DIRECT,no-resolve",
+		"GEOSITE,private,DIRECT",
+		"MATCH," + GroupGeneral,
+	} {
+		if !contains(globalParsed.Rules, want) {
+			t.Errorf("global mode missing %q in rules: %+v", want, globalParsed.Rules)
+		}
+	}
+	for _, forbid := range []string{"GEOSITE,cn,DIRECT", "GEOIP,CN,DIRECT,no-resolve"} {
+		if contains(globalParsed.Rules, forbid) {
+			t.Errorf("global mode must not include %q in rules: %+v", forbid, globalParsed.Rules)
+		}
+	}
+
+	// 2. Rule mode keeps CN direct rules alongside local/10.10.10.0/24 bypass.
+	ruleSettings := config.DefaultSettings()
+	ruleSettings.RoutingMode = "rule"
+	ruleOut, _, err := GenerateConfig(config.AppState{
+		Settings:   ruleSettings,
+		RawProxies: baseProxies,
+		Metrics:    baseMetrics,
+	}, 7890, "127.0.0.1:9091", "sec", 17891)
+	if err != nil {
+		t.Fatalf("GenerateConfig rule failed: %v", err)
+	}
+	var ruleParsed struct {
+		Rules []string `yaml:"rules"`
+	}
+	if err := yaml.Unmarshal(ruleOut, &ruleParsed); err != nil {
+		t.Fatalf("yaml.Unmarshal rule failed: %v", err)
+	}
+	for _, want := range []string{
+		"IP-CIDR,10.10.10.0/24,DIRECT,no-resolve",
+		"GEOSITE,cn,DIRECT",
+		"GEOIP,CN,DIRECT,no-resolve",
+	} {
+		if !contains(ruleParsed.Rules, want) {
+			t.Errorf("rule mode missing %q in rules: %+v", want, ruleParsed.Rules)
+		}
+	}
+}
