@@ -116,6 +116,7 @@
   const proxyPortInput = document.getElementById("proxy-port");
   const proxyUserInput = document.getElementById("proxy-user");
   const proxyPassInput = document.getElementById("proxy-pass");
+  const localSubnetsInput = document.getElementById("local-subnets");
   const resetAllOverridesBtn = document.getElementById("reset-all-overrides-btn");
 
   const rulesCountEl = document.getElementById("rules-count");
@@ -514,6 +515,9 @@
         proxyUserInput.value = st.settings.proxyUser || "";
         proxyPassInput.value = "";
         proxyPassInput.placeholder = st.settings.proxyPassSet ? "已设置密码（留空保持不变）" : "设置或修改代理密码";
+        if (localSubnetsInput) {
+          localSubnetsInput.value = Array.isArray(st.settings.localSubnets) ? st.settings.localSubnets.join(", ") : "";
+        }
         settingsLoaded = true;
       }
     }
@@ -741,6 +745,17 @@
         latWrap.appendChild(makeStatusChip("超时", "dot-danger", true));
       } else {
         latWrap.appendChild(makeStatusChip("未测", "dot-idle", false));
+      }
+      const realTotal = (n.realConnSuccess || 0) + (n.realConnFails || 0);
+      if (realTotal > 0) {
+        const failPct = Math.round(((n.realConnFails || 0) / realTotal) * 100);
+        const okPct = 100 - failPct;
+        const realDot = failPct >= 30 ? "dot-danger" : (failPct >= 10 ? "dot-warn" : "dot-ok");
+        const realLabel = failPct >= 10 ? ("失败 " + failPct + "%") : ("真实 " + okPct + "%");
+        const realChip = makeStatusChip(realLabel, realDot, true);
+        const respNote = n.realRespEwma > 0 ? " · 真实响应 " + Math.round(n.realRespEwma) + "ms" : "";
+        realChip.title = "真实连接: 成功 " + (n.realConnSuccess || 0) + " / 失败 " + (n.realConnFails || 0) + respNote;
+        latWrap.appendChild(realChip);
       }
       latTd.appendChild(latWrap);
 
@@ -974,11 +989,16 @@
 
   settingsForm.addEventListener("submit", async function (e) {
     e.preventDefault();
+    const rawSubnets = localSubnetsInput ? localSubnetsInput.value : "";
+    const parsedSubnets = rawSubnets.split(/[\s,，]+/).map(function (s) {
+      return s.trim();
+    }).filter(Boolean);
     try {
       await api("/api/settings", {
         method: "POST",
         body: JSON.stringify({
           routingMode: routingModeInput ? routingModeInput.value : "rule",
+          localSubnets: parsedSubnets,
           preferredRegion: prefRegionInput.value,
           videoPoolSize: Number(videoPoolSizeInput.value),
           generalPoolSize: Number(generalPoolSizeInput.value),
@@ -1075,6 +1095,7 @@
       if (connFilterMode === "proxy" && c.direct) return false;
       if (query) {
         const hay = [
+          c.sourceIp || "",
           c.host || "",
           c.destinationIp || "",
           c.rule || "",
@@ -1110,9 +1131,10 @@
       mainHost.textContent = c.host || c.destinationIp || "--";
       const subHost = document.createElement("span");
       subHost.className = "node-sub mono";
+      const srcPart = c.sourceIp ? c.sourceIp + " · " : "";
       const portPart = c.destinationPort ? ":" + c.destinationPort : "";
       const netPart = c.network ? c.network.toUpperCase() + " · " : "";
-      subHost.textContent = netPart + (c.destinationIp || "") + portPart + " · " + formatDate(c.lastSeen);
+      subHost.textContent = srcPart + netPart + (c.destinationIp || "") + portPart + " · " + formatDate(c.lastSeen);
       hostWrap.appendChild(mainHost);
       hostWrap.appendChild(subHost);
       hostTd.appendChild(hostWrap);

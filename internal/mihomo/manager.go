@@ -35,6 +35,7 @@ type Connection struct {
 	Rule        string   `json:"rule"`
 	RulePayload string   `json:"rulePayload"`
 	Metadata    struct {
+		SourceIP        string `json:"sourceIP"`
 		Host            string `json:"host"`
 		DestinationIP   string `json:"destinationIP"`
 		DestinationPort string `json:"destinationPort"`
@@ -55,6 +56,9 @@ type Manager struct {
 
 	mu      sync.Mutex
 	running atomic.Bool
+
+	logMu       sync.RWMutex
+	logObserver func(line string)
 }
 
 // NewManager prepares the mihomo working directory and returns a Manager.
@@ -88,6 +92,55 @@ func (m *Manager) WriteConfig(yamlBytes []byte) error {
 	return writeFileAtomic(m.configPath, yamlBytes, 0o600)
 }
 
+// SetLogObserver registers an optional callback invoked for each line written by mihomo.
+func (m *Manager) SetLogObserver(fn func(line string)) {
+	m.logMu.Lock()
+	defer m.logMu.Unlock()
+	m.logObserver = fn
+}
+
+func (m *Manager) observeLine(line string) {
+	m.logMu.RLock()
+	fn := m.logObserver
+	m.logMu.RUnlock()
+	if fn != nil {
+		fn(line)
+	}
+}
+
+type lineObserverWriter struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+	fn  func(string)
+}
+
+func newLineObserverWriter(fn func(string)) *lineObserverWriter {
+	return &lineObserverWriter{fn: fn}
+}
+
+func (w *lineObserverWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	for _, b := range p {
+		if b == '\n' {
+			line := w.buf.String()
+			w.buf.Reset()
+			w.fn(line)
+			continue
+		}
+		if b != '\r' {
+			w.buf.WriteByte(b)
+			if w.buf.Len() > 8192 {
+				line := w.buf.String()
+				w.buf.Reset()
+				w.fn(line)
+			}
+		}
+	}
+	return len(p), nil
+}
+
 // Run starts mihomo and restarts it with backoff if it exits while ctx is active.
 func (m *Manager) Run(ctx context.Context) {
 	backoff := time.Second
@@ -98,8 +151,8 @@ func (m *Manager) Run(ctx context.Context) {
 		start := time.Now()
 		cmd := exec.CommandContext(ctx, m.binPath, "-d", m.workDir, "-f", m.configPath)
 		configureCmd(cmd)
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
+		cmd.Stdout = io.MultiWriter(os.Stdout, newLineObserverWriter(m.observeLine))
+		cmd.Stderr = io.MultiWriter(os.Stderr, newLineObserverWriter(m.observeLine))
 
 		if err := cmd.Start(); err != nil {
 			m.running.Store(false)
@@ -203,11 +256,19 @@ func (m *Manager) TestDelay(ctx context.Context, proxyName string, timeoutMs int
 
 // SelectProbeProxy switches the internal __PROBE__ selector group to proxyName.
 func (m *Manager) SelectProbeProxy(ctx context.Context, proxyName string) error {
+	return m.SelectProbeProxyGroup(ctx, GroupProbe, proxyName)
+}
+
+// SelectProbeProxyGroup switches the specified internal probe selector group to proxyName.
+func (m *Manager) SelectProbeProxyGroup(ctx context.Context, groupName, proxyName string) error {
+	if groupName == "" {
+		groupName = GroupProbe
+	}
 	payload, err := json.Marshal(map[string]string{"name": proxyName})
 	if err != nil {
 		return err
 	}
-	path := fmt.Sprintf("/proxies/%s", url.PathEscape(GroupProbe))
+	path := fmt.Sprintf("/proxies/%s", url.PathEscape(groupName))
 	req, err := m.newRequest(ctx, http.MethodPut, path, bytes.NewReader(payload))
 	if err != nil {
 		return err
@@ -219,7 +280,7 @@ func (m *Manager) SelectProbeProxy(ctx context.Context, proxyName string) error 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
-		return fmt.Errorf("select probe proxy returned HTTP %d", resp.StatusCode)
+		return fmt.Errorf("select probe proxy (%s) returned HTTP %d", groupName, resp.StatusCode)
 	}
 	return nil
 }

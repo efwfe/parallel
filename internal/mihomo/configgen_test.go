@@ -84,8 +84,9 @@ func TestGenerateConfigParallelPoolsAndAuth(t *testing.T) {
 	if len(parsed.Authentication) != 1 || parsed.Authentication[0] != "alice:s3cretPass" {
 		t.Errorf("unexpected authentication config: %+v", parsed.Authentication)
 	}
-	if len(parsed.ProxyGroups) != 4 {
-		t.Errorf("expected 4 proxy-groups, got %d", len(parsed.ProxyGroups))
+	wantGroups := 3 + ProbeWorkerCount
+	if len(parsed.ProxyGroups) != wantGroups {
+		t.Errorf("expected %d proxy-groups, got %d", wantGroups, len(parsed.ProxyGroups))
 	}
 	hasCNDirect := false
 	for _, r := range parsed.Rules {
@@ -581,6 +582,121 @@ func TestGenerateConfigGlobalMode(t *testing.T) {
 	} {
 		if !contains(ruleParsed.Rules, want) {
 			t.Errorf("rule mode missing %q in rules: %+v", want, ruleParsed.Rules)
+		}
+	}
+}
+
+func TestLatencyWeightedSelectionPrefersFastResponse(t *testing.T) {
+	settings := config.DefaultSettings()
+	settings.PreferredRegion = "AUTO"
+	settings.VideoPoolSize = 2
+	settings.GeneralPoolSize = 2
+
+	state := config.AppState{
+		Settings: settings,
+		RawProxies: []map[string]any{
+			{"name": "Slow-Resp", "type": "vless", "server": "s1.example.com", "port": 443},
+			{"name": "Fast-Resp", "type": "vless", "server": "s2.example.com", "port": 443},
+		},
+		Metrics: map[string]*config.NodeMetric{
+			"Slow-Resp": {Name: "Slow-Resp", Region: "US", LatencyMs: 450, LatencyJitterMs: 30, SpeedMbps: 35, UnlockNetflix: true, SuccessCount: 10},
+			"Fast-Resp": {Name: "Fast-Resp", Region: "HK", LatencyMs: 80, LatencyJitterMs: 30, SpeedMbps: 25, UnlockNetflix: true, SuccessCount: 10},
+		},
+	}
+
+	_, pool, err := GenerateConfig(state, 7890, "127.0.0.1:9091", "sec", 17891)
+	if err != nil {
+		t.Fatalf("GenerateConfig failed: %v", err)
+	}
+	if len(pool.GeneralPool) == 0 || pool.GeneralPool[0] != "Fast-Resp" {
+		t.Fatalf("expected Fast-Resp ranked first in GeneralPool, got %+v", pool.GeneralPool)
+	}
+	if len(pool.StreamingPool) == 0 || pool.StreamingPool[0] != "Fast-Resp" {
+		t.Fatalf("expected Fast-Resp ranked first in StreamingPool, got %+v", pool.StreamingPool)
+	}
+	if len(pool.VideoPool) == 0 || pool.VideoPool[0] != "Fast-Resp" {
+		t.Fatalf("expected Fast-Resp ranked first in VideoPool, got %+v", pool.VideoPool)
+	}
+}
+
+func TestRealConnectionFailureRateDemotesNode(t *testing.T) {
+	settings := config.DefaultSettings()
+	settings.PreferredRegion = "AUTO"
+	settings.VideoPoolSize = 2
+	settings.GeneralPoolSize = 2
+
+	state := config.AppState{
+		Settings: settings,
+		RawProxies: []map[string]any{
+			{"name": "Flaky-Fast", "type": "vless", "server": "s1.example.com", "port": 443},
+			{"name": "Reliable-Mid", "type": "vless", "server": "s2.example.com", "port": 443},
+		},
+		Metrics: map[string]*config.NodeMetric{
+			"Flaky-Fast":   {Name: "Flaky-Fast", Region: "HK", LatencyMs: 80, SpeedMbps: 30, UnlockNetflix: true, RealConnSuccess: 5, RealConnFails: 5},
+			"Reliable-Mid": {Name: "Reliable-Mid", Region: "HK", LatencyMs: 160, SpeedMbps: 30, UnlockNetflix: true, RealConnSuccess: 10, RealConnFails: 0},
+		},
+	}
+
+	_, pool, err := GenerateConfig(state, 7890, "127.0.0.1:9091", "sec", 17891)
+	if err != nil {
+		t.Fatalf("GenerateConfig failed: %v", err)
+	}
+	if len(pool.GeneralPool) == 0 || pool.GeneralPool[0] != "Reliable-Mid" {
+		t.Fatalf("expected Reliable-Mid ranked first in GeneralPool, got %+v", pool.GeneralPool)
+	}
+	if len(pool.StreamingPool) == 0 || pool.StreamingPool[0] != "Reliable-Mid" {
+		t.Fatalf("expected Reliable-Mid ranked first in StreamingPool, got %+v", pool.StreamingPool)
+	}
+	if len(pool.VideoPool) == 0 || pool.VideoPool[0] != "Reliable-Mid" {
+		t.Fatalf("expected Reliable-Mid ranked first in VideoPool, got %+v", pool.VideoPool)
+	}
+}
+
+func TestGenerateConfigCustomLocalSubnets(t *testing.T) {
+	settings := config.DefaultSettings()
+	settings.RoutingMode = "global"
+	settings.LocalSubnets = []string{"10.10.10.0/24", "192.168.50.0/24", "172.16.1.10"}
+
+	out, _, err := GenerateConfig(config.AppState{
+		Settings: settings,
+		RawProxies: []map[string]any{
+			{"name": "HK-1", "type": "vless", "server": "hk1.example.com", "port": 443},
+		},
+		Metrics: map[string]*config.NodeMetric{
+			"HK-1": {Name: "HK-1", Region: "HK", LatencyMs: 40, SpeedMbps: 100},
+		},
+	}, 7890, "127.0.0.1:9091", "sec", 17891)
+	if err != nil {
+		t.Fatalf("GenerateConfig failed: %v", err)
+	}
+	var parsed struct {
+		Rules []string `yaml:"rules"`
+	}
+	if err := yaml.Unmarshal(out, &parsed); err != nil {
+		t.Fatalf("yaml.Unmarshal failed: %v", err)
+	}
+
+	idxOf := func(rule string) int {
+		for i, r := range parsed.Rules {
+			if r == rule {
+				return i
+			}
+		}
+		return -1
+	}
+
+	lanIdx := idxOf("GEOIP,LAN,DIRECT,no-resolve")
+	if lanIdx < 0 {
+		t.Fatalf("missing GEOIP,LAN,DIRECT,no-resolve in %+v", parsed.Rules)
+	}
+	for _, want := range []string{
+		"IP-CIDR,10.10.10.0/24,DIRECT,no-resolve",
+		"IP-CIDR,192.168.50.0/24,DIRECT,no-resolve",
+		"IP-CIDR,172.16.1.10/32,DIRECT,no-resolve",
+	} {
+		idx := idxOf(want)
+		if idx < 0 || idx >= lanIdx {
+			t.Errorf("expected custom local subnet rule %q before GEOIP,LAN (idx=%d, lanIdx=%d)", want, idx, lanIdx)
 		}
 	}
 }

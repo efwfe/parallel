@@ -110,21 +110,23 @@ func GenerateRandomHex(numBytes int) (string, error) {
 
 // Settings controls parallel pool sizing, preferred region, proxy endpoint, and proxy authentication.
 type Settings struct {
-	RoutingMode      string `json:"routingMode,omitempty"`
-	PreferredRegion  string `json:"preferredRegion"`
-	VideoPoolSize    int    `json:"videoPoolSize"`
-	GeneralPoolSize  int    `json:"generalPoolSize"`
-	ProxyHost        string `json:"proxyHost,omitempty"`
-	ProxyPort        int    `json:"proxyPort,omitempty"`
-	ProxyUser        string `json:"proxyUser"`
-	ProxyPass        string `json:"proxyPass"`
-	AutoRefreshHours int    `json:"autoRefreshHours"`
+	RoutingMode      string   `json:"routingMode,omitempty"`
+	LocalSubnets     []string `json:"localSubnets,omitempty"`
+	PreferredRegion  string   `json:"preferredRegion"`
+	VideoPoolSize    int      `json:"videoPoolSize"`
+	GeneralPoolSize  int      `json:"generalPoolSize"`
+	ProxyHost        string   `json:"proxyHost,omitempty"`
+	ProxyPort        int      `json:"proxyPort,omitempty"`
+	ProxyUser        string   `json:"proxyUser"`
+	ProxyPass        string   `json:"proxyPass"`
+	AutoRefreshHours int      `json:"autoRefreshHours"`
 }
 
 // DefaultSettings returns sensible defaults for daily browsing and streaming.
 func DefaultSettings() Settings {
 	return Settings{
 		RoutingMode:      "rule",
+		LocalSubnets:     []string{"10.10.10.0/24"},
 		PreferredRegion:  "HK",
 		VideoPoolSize:    4,
 		GeneralPoolSize:  6,
@@ -184,6 +186,45 @@ func (s *Settings) ValidateAndNormalize() error {
 		return fmt.Errorf("invalid proxyPort %d: must be between 1 and 65535", s.ProxyPort)
 	}
 
+	if s.LocalSubnets == nil {
+		s.LocalSubnets = []string{"10.10.10.0/24"}
+	} else {
+		if len(s.LocalSubnets) > 64 {
+			return errors.New("too many localSubnets (max 64)")
+		}
+		cleaned := make([]string, 0, len(s.LocalSubnets))
+		seen := make(map[string]bool, len(s.LocalSubnets))
+		for _, raw := range s.LocalSubnets {
+			entry := strings.TrimSpace(raw)
+			if entry == "" {
+				continue
+			}
+			var normalized string
+			if strings.Contains(entry, "/") {
+				_, ipNet, err := net.ParseCIDR(entry)
+				if err != nil {
+					return fmt.Errorf("invalid localSubnet %q: %w", entry, err)
+				}
+				normalized = ipNet.String()
+			} else {
+				ip := net.ParseIP(entry)
+				if ip == nil {
+					return fmt.Errorf("invalid localSubnet %q: must be CIDR or IP", entry)
+				}
+				if ip.To4() != nil {
+					normalized = ip.String() + "/32"
+				} else {
+					normalized = ip.String() + "/128"
+				}
+			}
+			if !seen[normalized] {
+				seen[normalized] = true
+				cleaned = append(cleaned, normalized)
+			}
+		}
+		s.LocalSubnets = cleaned
+	}
+
 	s.ProxyUser = strings.TrimSpace(s.ProxyUser)
 	s.ProxyPass = strings.TrimSpace(s.ProxyPass)
 	if (s.ProxyUser != "" && s.ProxyPass == "") || (s.ProxyUser == "" && s.ProxyPass != "") {
@@ -232,6 +273,9 @@ type NodeMetric struct {
 	FailureCount     int       `json:"failureCount,omitempty"`
 	ConsecutiveFails int       `json:"consecutiveFails,omitempty"`
 	SpeedTestFailed  bool      `json:"speedTestFailed,omitempty"`
+	RealConnSuccess  int       `json:"realConnSuccess,omitempty"`
+	RealConnFails    int       `json:"realConnFails,omitempty"`
+	RealRespEWMA     float64   `json:"realRespEwma,omitempty"`
 }
 
 // SubscriptionInfo tracks imported subscription metadata.
@@ -344,6 +388,9 @@ func (s *Store) Snapshot() AppState {
 		PoolOverrides: clonePoolOverrides(s.state.PoolOverrides),
 		CustomRules:   append([]CustomRule(nil), s.state.CustomRules...),
 	}
+	if s.state.Settings.LocalSubnets != nil {
+		cp.Settings.LocalSubnets = append([]string{}, s.state.Settings.LocalSubnets...)
+	}
 	for i, p := range s.state.RawProxies {
 		m := make(map[string]any, len(p))
 		for k, v := range p {
@@ -407,6 +454,9 @@ func (s *Store) SetSubscription(info SubscriptionInfo, proxies []map[string]any,
 			m.FailureCount = prev.FailureCount
 			m.ConsecutiveFails = prev.ConsecutiveFails
 			m.SpeedTestFailed = prev.SpeedTestFailed
+			m.RealConnSuccess = prev.RealConnSuccess
+			m.RealConnFails = prev.RealConnFails
+			m.RealRespEWMA = prev.RealRespEWMA
 		}
 		newMetrics[name] = m
 	}

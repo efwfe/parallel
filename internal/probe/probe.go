@@ -42,6 +42,22 @@ type Prober struct {
 	poolMu     sync.RWMutex
 	lastPool   mihomo.PoolSnapshot
 	hasApplied bool
+
+	trackMu       sync.Mutex
+	trackedConns  map[string]trackedConn
+	pendingSucc   map[string]int
+	pendingFails  map[string]int
+	pendingRespMs map[string][]float64
+	pendingEvents int
+}
+
+type trackedConn struct {
+	node      string
+	firstSeen time.Time
+	upload    int64
+	download  int64
+	responded bool
+	penalized bool
 }
 
 // NewProber constructs a Prober.
@@ -54,7 +70,7 @@ func NewProber(
 	probePort int,
 	logger *slog.Logger,
 ) *Prober {
-	return &Prober{
+	p := &Prober{
 		store:            store,
 		mgr:              mgr,
 		proxyPort:        proxyPort,
@@ -62,7 +78,15 @@ func NewProber(
 		controllerSecret: controllerSecret,
 		probePort:        probePort,
 		logger:           logger,
+		trackedConns:     make(map[string]trackedConn),
+		pendingSucc:      make(map[string]int),
+		pendingFails:     make(map[string]int),
+		pendingRespMs:    make(map[string][]float64),
 	}
+	if mgr != nil {
+		mgr.SetLogObserver(p.observeMihomoLog)
+	}
+	return p
 }
 
 // ApplyConfig regenerates mihomo YAML from Store and reloads mihomo.
@@ -201,7 +225,7 @@ func (p *Prober) runLatencyInternal(ctx context.Context) error {
 	}
 	close(jobs)
 
-	workers := 4
+	workers := 6
 	if len(targets) < workers {
 		workers = len(targets)
 	}
@@ -303,43 +327,84 @@ func (p *Prober) RunSpeedAndUnlockTest(ctx context.Context) error {
 		return nil
 	}
 
-	proxyURL, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", p.probePort))
-	if err != nil {
-		return err
-	}
-	transport := &http.Transport{
-		Proxy:             http.ProxyURL(proxyURL),
-		DisableKeepAlives: true,
-	}
-	defer transport.CloseIdleConnections()
-
 	type probeOutcome struct {
 		speedMbps     float64
 		unlockNetflix bool
 		unlockDisney  bool
 	}
 	outcomes := make(map[string]probeOutcome, len(candidates))
+	var outMu sync.Mutex
 
+	jobs := make(chan *config.NodeMetric, len(candidates))
 	for _, node := range candidates {
-		if ctx.Err() != nil {
-			break
-		}
-		if err := p.mgr.SelectProbeProxy(ctx, node.Name); err != nil {
-			p.logger.Warn("select probe proxy failed", "node", node.Name, "err", err)
-			continue
-		}
-
-		speedMbps := measureDownloadMbps(ctx, transport)
-		nf := checkNetflixUnlock(ctx, transport)
-		dp := checkDisneyUnlock(ctx, transport)
-
-		outcomes[node.Name] = probeOutcome{
-			speedMbps:     speedMbps,
-			unlockNetflix: nf,
-			unlockDisney:  dp,
-		}
-		transport.CloseIdleConnections()
+		jobs <- node
 	}
+	close(jobs)
+
+	workers := mihomo.ProbeWorkerCount
+	if len(candidates) < workers {
+		workers = len(candidates)
+	}
+
+	var workerWG sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		workerWG.Add(1)
+		go func(workerIdx int) {
+			defer workerWG.Done()
+			groupName := mihomo.ProbeGroupName(workerIdx)
+			proxyURL, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", p.probePort+workerIdx))
+			if err != nil {
+				p.logger.Warn("invalid probe proxy URL", "worker", workerIdx, "err", err)
+				return
+			}
+			transport := &http.Transport{
+				Proxy:             http.ProxyURL(proxyURL),
+				DisableKeepAlives: true,
+			}
+			defer transport.CloseIdleConnections()
+
+			for node := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				if err := p.mgr.SelectProbeProxyGroup(ctx, groupName, node.Name); err != nil {
+					p.logger.Warn("select probe proxy failed", "group", groupName, "node", node.Name, "err", err)
+					continue
+				}
+
+				var (
+					speedMbps float64
+					nf        bool
+					dp        bool
+					subWG     sync.WaitGroup
+				)
+				subWG.Add(3)
+				go func() {
+					defer subWG.Done()
+					speedMbps = measureDownloadMbps(ctx, transport)
+				}()
+				go func() {
+					defer subWG.Done()
+					nf = checkNetflixUnlock(ctx, transport)
+				}()
+				go func() {
+					defer subWG.Done()
+					dp = checkDisneyUnlock(ctx, transport)
+				}()
+				subWG.Wait()
+
+				outMu.Lock()
+				outcomes[node.Name] = probeOutcome{
+					speedMbps:     speedMbps,
+					unlockNetflix: nf,
+					unlockDisney:  dp,
+				}
+				outMu.Unlock()
+				transport.CloseIdleConnections()
+			}
+		}(w)
+	}
+	workerWG.Wait()
 
 	now := time.Now().UTC()
 	if err := p.store.UpdateMetrics(func(metrics map[string]*config.NodeMetric) {
@@ -381,10 +446,12 @@ func (p *Prober) RunSpeedAndUnlockTest(ctx context.Context) error {
 	return p.ApplyConfigIfChanged(ctx)
 }
 
-// StartBackgroundLoop runs periodic node health checks and subscription auto-refreshes.
+// StartBackgroundLoop runs periodic node health checks, passive connection tracking, and subscription auto-refreshes.
 func (p *Prober) StartBackgroundLoop(ctx context.Context) {
+	passiveTicker := time.NewTicker(10 * time.Second)
 	healthTicker := time.NewTicker(120 * time.Second)
 	refreshTicker := time.NewTicker(5 * time.Minute)
+	defer passiveTicker.Stop()
 	defer healthTicker.Stop()
 	defer refreshTicker.Stop()
 
@@ -406,6 +473,19 @@ func (p *Prober) StartBackgroundLoop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-passiveTicker.C:
+			if !p.mgr.IsRunning() {
+				continue
+			}
+			snap, err := p.mgr.GetConnections(ctx)
+			if err != nil {
+				continue
+			}
+			if changed := p.SampleConnections(ctx, snap, time.Now()); changed {
+				if err := p.ApplyConfigIfChanged(ctx); err != nil {
+					p.logger.Warn("passive rebalance reload failed", "err", err)
+				}
+			}
 		case <-healthTicker.C:
 			if !p.mgr.IsRunning() || p.speedRunning.Load() {
 				continue
@@ -420,6 +500,196 @@ func (p *Prober) StartBackgroundLoop(ctx context.Context) {
 			p.maybeRefreshSubscription(ctx)
 		}
 	}
+}
+
+func (p *Prober) observeMihomoLog(line string) {
+	lower := strings.ToLower(line)
+	hasErr := false
+	for _, kw := range []string{"error", "timeout", "eof", "reset", "refused", "failed", "closed"} {
+		if strings.Contains(lower, kw) {
+			hasErr = true
+			break
+		}
+	}
+	if !hasErr {
+		return
+	}
+
+	metrics := p.store.Snapshot().Metrics
+	bestMatch := ""
+	for name, m := range metrics {
+		if m == nil || m.Disabled || name == "" {
+			continue
+		}
+		if len(name) > len(bestMatch) && strings.Contains(line, name) {
+			bestMatch = name
+		}
+	}
+	if bestMatch == "" {
+		return
+	}
+
+	p.trackMu.Lock()
+	if p.pendingFails == nil {
+		p.pendingFails = make(map[string]int)
+	}
+	p.pendingFails[bestMatch]++
+	p.pendingEvents++
+	p.trackMu.Unlock()
+}
+
+// SampleConnections inspects active/closed connections to track real-world response times and failures.
+func (p *Prober) SampleConnections(ctx context.Context, snap *mihomo.ConnectionsSnapshot, now time.Time) bool {
+	if p.store == nil {
+		return false
+	}
+
+	activeIDs := make(map[string]bool)
+
+	p.trackMu.Lock()
+	if p.trackedConns == nil {
+		p.trackedConns = make(map[string]trackedConn)
+	}
+	if p.pendingSucc == nil {
+		p.pendingSucc = make(map[string]int)
+	}
+	if p.pendingFails == nil {
+		p.pendingFails = make(map[string]int)
+	}
+	if p.pendingRespMs == nil {
+		p.pendingRespMs = make(map[string][]float64)
+	}
+
+	if snap != nil {
+		for _, c := range snap.Connections {
+			nodeName := extractOutboundNode(c.Chains)
+			if nodeName == "" {
+				continue
+			}
+			id := strings.TrimSpace(c.ID)
+			if id == "" {
+				id = nodeName + "|" + c.Metadata.Host
+			}
+			activeIDs[id] = true
+
+			prev, existed := p.trackedConns[id]
+			if !existed {
+				responded := c.Download > 0
+				p.trackedConns[id] = trackedConn{
+					node:      nodeName,
+					firstSeen: now,
+					upload:    c.Upload,
+					download:  c.Download,
+					responded: responded,
+				}
+				continue
+			}
+
+			if !prev.responded && c.Download > 0 {
+				prev.responded = true
+				respMs := float64(now.Sub(prev.firstSeen).Milliseconds())
+				if respMs > 0 && respMs < 60000 {
+					p.pendingRespMs[prev.node] = append(p.pendingRespMs[prev.node], respMs)
+					p.pendingEvents++
+				}
+			} else if !prev.responded && !prev.penalized && c.Upload > 0 && now.Sub(prev.firstSeen) >= 15*time.Second {
+				p.pendingFails[prev.node]++
+				p.pendingEvents++
+				prev.penalized = true
+			}
+			prev.upload = c.Upload
+			prev.download = c.Download
+			p.trackedConns[id] = prev
+		}
+	}
+
+	for id, tc := range p.trackedConns {
+		if activeIDs[id] {
+			continue
+		}
+		if tc.responded {
+			p.pendingSucc[tc.node]++
+			p.pendingEvents++
+		} else if !tc.penalized && tc.upload > 0 {
+			p.pendingFails[tc.node]++
+			p.pendingEvents++
+		}
+		delete(p.trackedConns, id)
+	}
+
+	if len(p.pendingSucc) == 0 && len(p.pendingFails) == 0 && len(p.pendingRespMs) == 0 {
+		p.trackMu.Unlock()
+		return false
+	}
+
+	succCopy := p.pendingSucc
+	failsCopy := p.pendingFails
+	respCopy := p.pendingRespMs
+	hadFails := len(failsCopy) > 0
+	events := p.pendingEvents
+
+	p.pendingSucc = make(map[string]int)
+	p.pendingFails = make(map[string]int)
+	p.pendingRespMs = make(map[string][]float64)
+	if hadFails || events >= 5 {
+		p.pendingEvents = 0
+	}
+	p.trackMu.Unlock()
+
+	if err := p.store.UpdateMetrics(func(metrics map[string]*config.NodeMetric) {
+		for name, n := range succCopy {
+			if m, ok := metrics[name]; ok && m != nil {
+				m.RealConnSuccess += n
+				decayRealConnWindow(m)
+			}
+		}
+		for name, n := range failsCopy {
+			if m, ok := metrics[name]; ok && m != nil {
+				m.RealConnFails += n
+				decayRealConnWindow(m)
+			}
+		}
+		for name, samples := range respCopy {
+			if m, ok := metrics[name]; ok && m != nil {
+				for _, ms := range samples {
+					if m.RealRespEWMA <= 0 {
+						m.RealRespEWMA = ms
+					} else {
+						m.RealRespEWMA = 0.3*ms + 0.7*m.RealRespEWMA
+					}
+				}
+			}
+		}
+	}); err != nil {
+		p.logger.Warn("persist passive telemetry failed", "err", err)
+		return false
+	}
+
+	return hadFails || events >= 5
+}
+
+func decayRealConnWindow(m *config.NodeMetric) {
+	if m.RealConnSuccess+m.RealConnFails > 60 {
+		m.RealConnSuccess /= 2
+		m.RealConnFails /= 2
+	}
+}
+
+func extractOutboundNode(chains []string) string {
+	if len(chains) == 0 {
+		return ""
+	}
+	for _, c := range chains {
+		if strings.HasPrefix(c, "__PROBE") {
+			return ""
+		}
+	}
+	node := strings.TrimSpace(chains[0])
+	switch strings.ToUpper(node) {
+	case "", "DIRECT", "REJECT", "COMPATIBLE", "PASS":
+		return ""
+	}
+	return node
 }
 
 func (p *Prober) maybeRefreshSubscription(ctx context.Context) {
@@ -479,7 +749,7 @@ func prioritizeDistinctServers(sortedCandidates []*config.NodeMetric) []*config.
 }
 
 func measureDownloadMbps(ctx context.Context, transport *http.Transport) float64 {
-	cctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	cctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 
 	client := &http.Client{Transport: transport}
@@ -510,7 +780,7 @@ func measureDownloadMbps(ctx context.Context, transport *http.Transport) float64
 }
 
 func checkNetflixUnlock(ctx context.Context, transport *http.Transport) bool {
-	cctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
 	client := &http.Client{Transport: transport}
@@ -529,7 +799,7 @@ func checkNetflixUnlock(ctx context.Context, transport *http.Transport) bool {
 }
 
 func checkDisneyUnlock(ctx context.Context, transport *http.Transport) bool {
-	cctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
 	client := &http.Client{Transport: transport}

@@ -18,10 +18,41 @@ const (
 	GroupGeneral   = "🌐 日常粘性并行"
 	GroupProbe     = "__PROBE__"
 
+	ProbeWorkerCount = 4
+
 	DefaultTestURL = "https://www.gstatic.com/generate_204"
 
 	incumbentHysteresisBonus = 1.15
 )
+
+// ProbeGroupName returns the internal selector group name for probe worker idx.
+func ProbeGroupName(idx int) string {
+	if idx <= 0 {
+		return GroupProbe
+	}
+	return fmt.Sprintf("__PROBE_%d__", idx)
+}
+
+func buildProbeListenersAndGroups(probePort int, targets []string) ([]map[string]any, []map[string]any) {
+	listeners := make([]map[string]any, 0, ProbeWorkerCount)
+	groups := make([]map[string]any, 0, ProbeWorkerCount)
+	for i := 0; i < ProbeWorkerCount; i++ {
+		groupName := ProbeGroupName(i)
+		listeners = append(listeners, map[string]any{
+			"name":   fmt.Sprintf("probe-in-%d", i),
+			"type":   "http",
+			"port":   probePort + i,
+			"listen": "127.0.0.1",
+			"proxy":  groupName,
+		})
+		groups = append(groups, map[string]any{
+			"name":    groupName,
+			"type":    "select",
+			"proxies": targets,
+		})
+	}
+	return listeners, groups
+}
 
 type poolScene int
 
@@ -54,6 +85,9 @@ type rankedNode struct {
 	consecutiveFails int
 	unlockNetflix    bool
 	unlockDisney     bool
+	realConnSuccess  int
+	realConnFails    int
+	realRespEWMA     float64
 }
 
 // GenerateConfig renders a mihomo configuration YAML from the current AppState.
@@ -102,22 +136,15 @@ func GenerateConfigWithPrev(state config.AppState, prev PoolSnapshot, proxyPort 
 	}
 
 	if len(state.RawProxies) == 0 {
+		probeListeners, probeGroups := buildProbeListenersAndGroups(probePort, []string{"DIRECT"})
 		doc["proxies"] = []any{}
-		doc["listeners"] = []map[string]any{
-			{
-				"name":   "probe-in",
-				"type":   "http",
-				"port":   probePort,
-				"listen": "127.0.0.1",
-				"proxy":  GroupProbe,
-			},
-		}
-		doc["proxy-groups"] = []map[string]any{
+		doc["listeners"] = probeListeners
+		groups := []map[string]any{
 			{"name": GroupVideo, "type": "select", "proxies": []string{"DIRECT"}},
 			{"name": GroupStreaming, "type": "select", "proxies": []string{"DIRECT"}},
 			{"name": GroupGeneral, "type": "select", "proxies": []string{"DIRECT"}},
-			{"name": GroupProbe, "type": "select", "proxies": []string{"DIRECT"}},
 		}
+		doc["proxy-groups"] = append(groups, probeGroups...)
 		doc["rules"] = []string{"MATCH,DIRECT"}
 
 		out, err := yaml.Marshal(doc)
@@ -155,6 +182,9 @@ func GenerateConfigWithPrev(state config.AppState, prev PoolSnapshot, proxyPort 
 			rn.consecutiveFails = m.ConsecutiveFails
 			rn.unlockNetflix = m.UnlockNetflix
 			rn.unlockDisney = m.UnlockDisney
+			rn.realConnSuccess = m.RealConnSuccess
+			rn.realConnFails = m.RealConnFails
+			rn.realRespEWMA = m.RealRespEWMA
 		}
 		candidates = append(candidates, rn)
 	}
@@ -199,17 +229,10 @@ func GenerateConfigWithPrev(state config.AppState, prev PoolSnapshot, proxyPort 
 	generalTargets := nonEmptyOrDirect(generalNodes)
 	probeTargets := nonEmptyOrDirect(allNames)
 
+	probeListeners, probeGroups := buildProbeListenersAndGroups(probePort, probeTargets)
 	doc["proxies"] = state.RawProxies
-	doc["listeners"] = []map[string]any{
-		{
-			"name":   "probe-in",
-			"type":   "http",
-			"port":   probePort,
-			"listen": "127.0.0.1",
-			"proxy":  GroupProbe,
-		},
-	}
-	doc["proxy-groups"] = []map[string]any{
+	doc["listeners"] = probeListeners
+	groups := []map[string]any{
 		{
 			"name":     GroupVideo,
 			"type":     "load-balance",
@@ -237,17 +260,16 @@ func GenerateConfigWithPrev(state config.AppState, prev PoolSnapshot, proxyPort 
 			"lazy":     false,
 			"proxies":  generalTargets,
 		},
-		{
-			"name":    GroupProbe,
-			"type":    "select",
-			"proxies": probeTargets,
-		},
 	}
-	rules := []string{
-		"IP-CIDR,10.10.10.0/24,DIRECT,no-resolve",
+	doc["proxy-groups"] = append(groups, probeGroups...)
+	rules := make([]string, 0, len(settings.LocalSubnets)+len(state.CustomRules)+20)
+	for _, cidr := range settings.LocalSubnets {
+		rules = append(rules, fmt.Sprintf("IP-CIDR,%s,DIRECT,no-resolve", cidr))
+	}
+	rules = append(rules,
 		"GEOIP,LAN,DIRECT,no-resolve",
 		"GEOSITE,private,DIRECT",
-	}
+	)
 	for _, rawRule := range state.CustomRules {
 		cr, err := config.ValidateAndNormalizeCustomRule(rawRule)
 		if err != nil {
@@ -338,6 +360,16 @@ func scoreNode(n rankedNode, scene poolScene, now time.Time, isIncumbent bool) f
 		reliability *= math.Pow(0.75, float64(n.consecutiveFails))
 	}
 
+	realTotal := n.realConnSuccess + n.realConnFails
+	realSuccessRate := 1.0
+	if realTotal >= 3 {
+		realSuccessRate = float64(n.realConnSuccess+1) / float64(realTotal+1)
+		reliability = 0.35*reliability + 0.65*realSuccessRate
+		if realSuccessRate < 0.60 {
+			reliability *= 0.5
+		}
+	}
+
 	var speedScore float64
 	if effSpeed > 0 {
 		speedScore = effSpeed / (effSpeed + 50.0)
@@ -352,11 +384,18 @@ func scoreNode(n rankedNode, scene poolScene, now time.Time, isIncumbent bool) f
 	var score float64
 	switch scene {
 	case sceneVideo:
-		score = 0.40*speedScore + 0.25*latScore + 0.15*reliability + 0.20*jitterScore
+		score = 0.40*speedScore + 0.35*latScore + 0.15*jitterScore + 0.10*reliability
 	case sceneStreaming:
-		score = 0.35*reliability + 0.30*latScore + 0.20*jitterScore + 0.15*speedScore
+		score = 0.45*latScore + 0.25*reliability + 0.15*jitterScore + 0.15*speedScore
 	default:
-		score = 0.45*latScore + 0.25*reliability + 0.20*speedScore + 0.10*jitterScore
+		score = 0.60*latScore + 0.15*reliability + 0.15*speedScore + 0.10*jitterScore
+	}
+
+	if realTotal >= 3 {
+		score *= 0.35 + 0.65*realSuccessRate
+		if realSuccessRate < 0.60 {
+			score *= 0.70
+		}
 	}
 
 	if isIncumbent {
@@ -366,13 +405,19 @@ func scoreNode(n rankedNode, scene poolScene, now time.Time, isIncumbent bool) f
 }
 
 func effectiveLatency(n rankedNode) float64 {
+	probeLat := 0.0
 	if n.latencyEWMA > 0 {
-		return n.latencyEWMA
+		probeLat = n.latencyEWMA
+	} else if n.latencyMs > 0 {
+		probeLat = float64(n.latencyMs)
 	}
-	if n.latencyMs > 0 {
-		return float64(n.latencyMs)
+	if n.realRespEWMA > 0 {
+		if probeLat > 0 {
+			return 0.6*probeLat + 0.4*n.realRespEWMA
+		}
+		return n.realRespEWMA
 	}
-	return 0
+	return probeLat
 }
 
 func effectiveSpeed(n rankedNode, now time.Time) float64 {

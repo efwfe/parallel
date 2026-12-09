@@ -38,6 +38,7 @@ const (
 
 type connectionLogEntry struct {
 	ID              string    `json:"id"`
+	SourceIP        string    `json:"sourceIp,omitempty"`
 	Host            string    `json:"host"`
 	DestinationIP   string    `json:"destinationIp,omitempty"`
 	DestinationPort string    `json:"destinationPort,omitempty"`
@@ -552,6 +553,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, _ sessionE
 		},
 		"settings": map[string]any{
 			"routingMode":      routingMode,
+			"localSubnets":     state.Settings.LocalSubnets,
 			"preferredRegion":  state.Settings.PreferredRegion,
 			"videoPoolSize":    state.Settings.VideoPoolSize,
 			"generalPoolSize":  state.Settings.GeneralPoolSize,
@@ -813,10 +815,13 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request, _ 
 	if strings.TrimSpace(req.RoutingMode) == "" {
 		req.RoutingMode = current.RoutingMode
 	}
+	if req.LocalSubnets == nil {
+		req.LocalSubnets = current.LocalSubnets
+	}
 	if strings.TrimSpace(req.ProxyUser) != "" && strings.TrimSpace(req.ProxyPass) == "" && current.ProxyPass != "" {
 		req.ProxyPass = current.ProxyPass
 	}
-	if req.ProxyPort > 0 && (req.ProxyPort == s.webPort || req.ProxyPort == 9091 || req.ProxyPort == 17891) {
+	if req.ProxyPort > 0 && (req.ProxyPort == s.webPort || req.ProxyPort == 9091 || (req.ProxyPort >= 17891 && req.ProxyPort < 17891+mihomo.ProbeWorkerCount)) {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("proxyPort %d conflicts with reserved service port", req.ProxyPort))
 		return
 	}
@@ -991,6 +996,7 @@ func (s *Server) buildSchedulePayload(includeOK bool, state config.AppState, poo
 		},
 		"settings": map[string]any{
 			"routingMode":      state.Settings.RoutingMode,
+			"localSubnets":     state.Settings.LocalSubnets,
 			"preferredRegion":  state.Settings.PreferredRegion,
 			"videoPoolSize":    state.Settings.VideoPoolSize,
 			"generalPoolSize":  state.Settings.GeneralPoolSize,
@@ -1123,6 +1129,16 @@ func (s *Server) recordConnections(snap *mihomo.ConnectionsSnapshot) []connectio
 
 	if snap != nil {
 		for _, c := range snap.Connections {
+			isProbe := false
+			for _, ch := range c.Chains {
+				if strings.HasPrefix(ch, "__PROBE") {
+					isProbe = true
+					break
+				}
+			}
+			if isProbe {
+				continue
+			}
 			id := strings.TrimSpace(c.ID)
 			if id == "" {
 				id = c.Metadata.Host + "|" + c.Metadata.DestinationIP + "|" + c.Metadata.DestinationPort
@@ -1138,6 +1154,7 @@ func (s *Server) recordConnections(snap *mihomo.ConnectionsSnapshot) []connectio
 			chains := append([]string(nil), c.Chains...)
 			s.recentConns[id] = connectionLogEntry{
 				ID:              id,
+				SourceIP:        c.Metadata.SourceIP,
 				Host:            host,
 				DestinationIP:   c.Metadata.DestinationIP,
 				DestinationPort: c.Metadata.DestinationPort,

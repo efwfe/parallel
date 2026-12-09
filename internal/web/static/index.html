@@ -471,6 +471,10 @@
                 <label for="proxy-pass">代理密码（可选）</label>
                 <input id="proxy-pass" type="password" autocomplete="new-password" placeholder="设置或修改代理密码">
               </div>
+              <div class="field field-full">
+                <label for="local-subnets">本地直连网段 (CIDR / IP，逗号分隔，全局模式下同样直连绕过)</label>
+                <input id="local-subnets" type="text" class="mono" autocomplete="off" placeholder="10.10.10.0/24, 192.168.1.0/24">
+              </div>
               <div class="field-full action-bar">
                 <button type="submit" class="btn btn-primary">保存并热更新规则</button>
                 <button id="reset-all-overrides-btn" type="button" class="btn btn-ghost">清除所有手动固定池</button>

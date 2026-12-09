@@ -692,3 +692,62 @@ func TestRoutingModeSwitchAPI(t *testing.T) {
 		t.Fatalf("expected 200 switching back to rule mode, got %d", ruleResp.StatusCode)
 	}
 }
+
+func TestUpdateSettingsLocalSubnets(t *testing.T) {
+	const token = "local-subnets-test-token-1234"
+	ts, _ := newTestServer(t, token)
+
+	doBearer := func(method, path, body string) *http.Response {
+		var r io.Reader
+		if body != "" {
+			r = strings.NewReader(body)
+		}
+		req, err := http.NewRequest(method, ts.URL+path, r)
+		if err != nil {
+			t.Fatalf("NewRequest %s %s: %v", method, path, err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("Do %s %s: %v", method, path, err)
+		}
+		return resp
+	}
+
+	// 1. Reject invalid CIDR.
+	badCIDR := doBearer(http.MethodPost, "/api/settings", `{"preferredRegion":"HK","videoPoolSize":4,"generalPoolSize":6,"autoRefreshHours":12,"localSubnets":["not-a-cidr"]}`)
+	badCIDR.Body.Close()
+	if badCIDR.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid localSubnet, got %d", badCIDR.StatusCode)
+	}
+
+	// 2. Persist custom subnets and verify in GET /api/status.
+	okResp := doBearer(http.MethodPost, "/api/settings", `{"preferredRegion":"HK","videoPoolSize":4,"generalPoolSize":6,"autoRefreshHours":12,"localSubnets":["10.10.10.0/24","192.168.50.0/24","172.16.0.5"]}`)
+	okResp.Body.Close()
+	if okResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 updating localSubnets, got %d", okResp.StatusCode)
+	}
+
+	stResp := doBearer(http.MethodGet, "/api/status", "")
+	defer stResp.Body.Close()
+	var st struct {
+		Settings struct {
+			LocalSubnets []string `json:"localSubnets"`
+		} `json:"settings"`
+	}
+	if err := json.NewDecoder(stResp.Body).Decode(&st); err != nil {
+		t.Fatalf("decode /api/status: %v", err)
+	}
+	want := []string{"10.10.10.0/24", "192.168.50.0/24", "172.16.0.5/32"}
+	if len(st.Settings.LocalSubnets) != len(want) {
+		t.Fatalf("expected %v, got %v", want, st.Settings.LocalSubnets)
+	}
+	for i := range want {
+		if st.Settings.LocalSubnets[i] != want[i] {
+			t.Fatalf("localSubnets[%d] = %q, want %q", i, st.Settings.LocalSubnets[i], want[i])
+		}
+	}
+}
