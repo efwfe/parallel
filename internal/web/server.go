@@ -32,6 +32,7 @@ const (
 	// TODO(security): prefix cookie with __Host- once served exclusively over HTTPS with COOKIE_SECURE=true.
 	sessionCookieName = "parallel_session"
 	sessionTTL        = 24 * time.Hour
+	desktopSessionTTL = 30 * 24 * time.Hour
 	maxRequestBody    = 2 << 20 // 2 MiB
 	maxRecentConns    = 150
 )
@@ -57,6 +58,7 @@ type connectionLogEntry struct {
 type sessionEntry struct {
 	expiresAt time.Time
 	csrfToken string
+	desktop   bool
 }
 
 type rateBucket struct {
@@ -267,11 +269,15 @@ func (s *Server) requireAuth(checkCSRF bool, next func(http.ResponseWriter, *htt
 			return
 		}
 
+		now := time.Now()
 		s.sessMu.Lock()
 		sess, ok := s.sessions[cookie.Value]
-		if ok && time.Now().After(sess.expiresAt) {
+		if ok && now.After(sess.expiresAt) {
 			delete(s.sessions, cookie.Value)
 			ok = false
+		} else if ok && sess.desktop && s.desktopMode && isLoopbackRequest(r) {
+			sess.expiresAt = now.Add(desktopSessionTTL)
+			s.sessions[cookie.Value] = sess
 		}
 		s.sessMu.Unlock()
 
@@ -388,11 +394,15 @@ func (s *Server) handleMeRoute(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if cookie, err := r.Cookie(sessionCookieName); err == nil && cookie.Value != "" {
+			now := time.Now()
 			s.sessMu.Lock()
 			sess, ok := s.sessions[cookie.Value]
-			if ok && time.Now().After(sess.expiresAt) {
+			if ok && now.After(sess.expiresAt) {
 				delete(s.sessions, cookie.Value)
 				ok = false
+			} else if ok && sess.desktop {
+				sess.expiresAt = now.Add(desktopSessionTTL)
+				s.sessions[cookie.Value] = sess
 			}
 			s.sessMu.Unlock()
 			if ok {
@@ -425,8 +435,9 @@ func (s *Server) handleMeRoute(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		s.sessions[sessionID] = sessionEntry{
-			expiresAt: now.Add(sessionTTL),
+			expiresAt: now.Add(desktopSessionTTL),
 			csrfToken: csrfToken,
+			desktop:   true,
 		}
 		s.sessMu.Unlock()
 
@@ -434,7 +445,6 @@ func (s *Server) handleMeRoute(w http.ResponseWriter, r *http.Request) {
 			Name:     sessionCookieName,
 			Value:    sessionID,
 			Path:     "/",
-			MaxAge:   int(sessionTTL.Seconds()),
 			HttpOnly: true,
 			Secure:   s.cookieSecure,
 			SameSite: http.SameSiteStrictMode,

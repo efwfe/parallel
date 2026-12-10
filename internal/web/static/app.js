@@ -2,6 +2,8 @@
 
 (function () {
   let csrfToken = "";
+  let isDesktop = false;
+  let desktopRefreshPromise = null;
   let pollTimer = null;
   let allNodes = [];
   let lastStatus = null;
@@ -150,8 +152,36 @@
     }, 3200);
   }
 
+  function refreshDesktopSession() {
+    if (desktopRefreshPromise) {
+      return desktopRefreshPromise;
+    }
+    desktopRefreshPromise = (async function () {
+      try {
+        const resp = await fetch("/api/me", { credentials: "same-origin" });
+        if (!resp.ok) {
+          return false;
+        }
+        const me = await resp.json();
+        if (me && me.authenticated && me.desktopMode) {
+          csrfToken = me.csrfToken || "";
+          isDesktop = true;
+          return true;
+        }
+      } catch (_) {
+        // Ignore refresh error and fall through.
+      }
+      return false;
+    })().finally(function () {
+      desktopRefreshPromise = null;
+    });
+    return desktopRefreshPromise;
+  }
+
   async function api(path, options) {
     const opts = options ? Object.assign({}, options) : {};
+    const retried = Boolean(opts._retried);
+    delete opts._retried;
     opts.credentials = "same-origin";
     const headers = Object.assign({}, opts.headers || {});
     if (opts.method === "POST") {
@@ -170,8 +200,20 @@
       data = {};
     }
     if (resp.status === 401 && path !== "/api/login" && path !== "/api/me") {
+      if (isDesktop && !retried) {
+        const refreshed = await refreshDesktopSession();
+        if (refreshed) {
+          return api(path, Object.assign({}, options, { _retried: true }));
+        }
+      }
       setLoggedOut();
       throw new Error(data.error || "请先登录");
+    }
+    if (resp.status === 403 && isDesktop && !retried && data && data.error === "invalid CSRF token") {
+      const refreshed = await refreshDesktopSession();
+      if (refreshed) {
+        return api(path, Object.assign({}, options, { _retried: true }));
+      }
     }
     if (!resp.ok) {
       throw new Error(data.error || "请求失败 (" + resp.status + ")");
@@ -249,8 +291,16 @@
     document.body.removeChild(ta);
   }
 
+  function applyDesktopChrome(enabled) {
+    const isMac = /Mac/i.test(navigator.platform || navigator.userAgent || "");
+    document.documentElement.classList.toggle("desktop-mode", Boolean(enabled));
+    document.documentElement.classList.toggle("platform-mac", Boolean(enabled && isMac));
+  }
+
   function setLoggedIn(csrf, isDesktopMode) {
     csrfToken = csrf;
+    isDesktop = Boolean(isDesktopMode);
+    applyDesktopChrome(isDesktop);
     settingsLoaded = false;
     subUrlLoaded = false;
     if (isDesktopMode) {
@@ -267,6 +317,8 @@
 
   function setLoggedOut() {
     csrfToken = "";
+    isDesktop = false;
+    applyDesktopChrome(false);
     settingsLoaded = false;
     subUrlLoaded = false;
     if (pollTimer) {

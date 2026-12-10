@@ -80,12 +80,14 @@ func main() {
 
 	mygo.App.WhenReady(func() {
 		mainWindow = mygo.NewWindow(mygo.WindowOptions{
-			Title:     "Parallel · 单端口多节点并行代理",
-			URL:       svc.WebURL(),
-			Width:     1220,
-			Height:    820,
-			MinWidth:  960,
-			MinHeight: 640,
+			Title:          "Parallel · 单端口多节点并行代理",
+			URL:            svc.WebURL(),
+			Width:          1220,
+			Height:         820,
+			MinWidth:       960,
+			MinHeight:      640,
+			TitleBarStyle:  mygo.TitleBarHidden,
+			TitleBarHeight: 44,
 		})
 
 		mainWindow.OnClose(func(e *mygo.CloseEvent) {

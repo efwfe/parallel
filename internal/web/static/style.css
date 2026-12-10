@@ -266,6 +266,10 @@ h3 {
   height: 100vh;
 }
 
+.sidebar-titlebar {
+  display: none;
+}
+
 .sidebar-top {
   display: flex;
   align-items: center;
@@ -1063,6 +1067,69 @@ tbody tr:hover {
 
 .toast.toast-error {
   border-color: var(--dot-danger);
+}
+
+/* Desktop Frameless Chrome */
+html.desktop-mode .topbar {
+  height: max(44px, var(--mygo-titlebar-height, 44px));
+  min-height: max(44px, var(--mygo-titlebar-height, 44px));
+  padding-right: calc(20px + var(--mygo-titlebar-inset-right, 0px));
+  --app-region: drag;
+  -webkit-app-region: drag;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+html.desktop-mode .topbar-right,
+html.desktop-mode .topbar button,
+html.desktop-mode .topbar a,
+html.desktop-mode .topbar input {
+  --app-region: no-drag;
+  -webkit-app-region: no-drag;
+}
+
+html.desktop-mode .sidebar-top {
+  --app-region: drag;
+  -webkit-app-region: drag;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+html.desktop-mode .sidebar,
+html.desktop-mode .nav-item {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+html.desktop-mode .endpoint-row .mono {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+html.desktop-mode .login-screen {
+  --app-region: drag;
+  -webkit-app-region: drag;
+}
+
+html.desktop-mode .login-card {
+  --app-region: no-drag;
+  -webkit-app-region: no-drag;
+}
+
+html.desktop-mode .toast {
+  top: calc(max(44px, var(--mygo-titlebar-height, 44px)) + 8px);
+}
+
+html.desktop-mode.platform-mac .sidebar {
+  padding-top: 0;
+}
+
+html.desktop-mode.platform-mac .sidebar-titlebar {
+  display: block;
+  height: max(12px, var(--mygo-titlebar-height, 44px));
+  flex-shrink: 0;
+  --app-region: drag;
+  -webkit-app-region: drag;
 }
 
 @media (max-width: 1020px) {

@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"parallel/internal/config"
 	"parallel/internal/mihomo"
@@ -749,5 +750,222 @@ func TestUpdateSettingsLocalSubnets(t *testing.T) {
 		if st.Settings.LocalSubnets[i] != want[i] {
 			t.Fatalf("localSubnets[%d] = %q, want %q", i, st.Settings.LocalSubnets[i], want[i])
 		}
+	}
+}
+
+func TestDesktopModeSessionPersistenceAndRenewal(t *testing.T) {
+	dir := t.TempDir()
+	store, err := config.NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	mgr, err := mihomo.NewManager("/bin/true", "", dir, "127.0.0.1:9091", "ctrl-secret", logger)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	prober := probe.NewProber(store, mgr, 7890, "127.0.0.1:9091", "ctrl-secret", 17891, logger)
+
+	const adminToken = "desktop-persist-test-token-1234"
+	startLoopbackSrv := func(desktopMode bool) (*Server, *httptest.Server) {
+		env := config.EnvConfig{
+			DataDir:     dir,
+			ProxyPort:   7890,
+			WebPort:     9090,
+			BindAddr:    "127.0.0.1",
+			AdminToken:  adminToken,
+			DesktopMode: desktopMode,
+		}
+		srv, err := NewServer(context.Background(), store, mgr, prober, env, logger)
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen 127.0.0.1: %v", err)
+		}
+		ts := httptest.NewUnstartedServer(srv.Handler())
+		ts.Listener = ln
+		ts.Start()
+		t.Cleanup(ts.Close)
+		return srv, ts
+	}
+
+	desktopSrv, desktopTS := startLoopbackSrv(true)
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatalf("cookiejar: %v", err)
+	}
+	client := &http.Client{Jar: jar}
+
+	// 1. Desktop /api/me sets parallel_session with MaxAge == 0 (session cookie).
+	meResp, err := client.Get(desktopTS.URL + "/api/me")
+	if err != nil {
+		t.Fatalf("GET desktop /api/me: %v", err)
+	}
+	meResp.Body.Close()
+	if meResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on desktop /api/me, got %d", meResp.StatusCode)
+	}
+	var sessionCookie *http.Cookie
+	for _, c := range meResp.Cookies() {
+		if c.Name == sessionCookieName {
+			sessionCookie = c
+			break
+		}
+	}
+	if sessionCookie == nil || sessionCookie.Value == "" {
+		t.Fatalf("expected %s cookie to be set", sessionCookieName)
+	}
+	if sessionCookie.MaxAge != 0 {
+		t.Fatalf("expected desktop session cookie MaxAge == 0, got %d", sessionCookie.MaxAge)
+	}
+
+	// 2. Desktop session has desktop == true and slides forward on GET /api/status.
+	desktopSrv.sessMu.Lock()
+	sess, ok := desktopSrv.sessions[sessionCookie.Value]
+	if !ok || !sess.desktop {
+		desktopSrv.sessMu.Unlock()
+		t.Fatalf("expected desktop session entry in server map, ok=%v desktop=%v", ok, sess.desktop)
+	}
+	sess.expiresAt = time.Now().Add(time.Hour)
+	desktopSrv.sessions[sessionCookie.Value] = sess
+	desktopSrv.sessMu.Unlock()
+
+	statusResp, err := client.Get(desktopTS.URL + "/api/status")
+	if err != nil {
+		t.Fatalf("GET /api/status: %v", err)
+	}
+	statusResp.Body.Close()
+	if statusResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /api/status, got %d", statusResp.StatusCode)
+	}
+
+	desktopSrv.sessMu.Lock()
+	renewedSess, ok := desktopSrv.sessions[sessionCookie.Value]
+	desktopSrv.sessMu.Unlock()
+	if !ok {
+		t.Fatalf("expected desktop session to remain present")
+	}
+	if !renewedSess.expiresAt.After(time.Now().Add(24 * time.Hour)) {
+		t.Fatalf("expected desktop session expiresAt to slide past 24h, got %v", renewedSess.expiresAt)
+	}
+
+	// 3. Clearing/expiring desktop session causes 401 on /api/status, then /api/me re-issues session + CSRF.
+	desktopSrv.sessMu.Lock()
+	delete(desktopSrv.sessions, sessionCookie.Value)
+	desktopSrv.sessMu.Unlock()
+
+	expiredResp, err := client.Get(desktopTS.URL + "/api/status")
+	if err != nil {
+		t.Fatalf("GET /api/status after clear: %v", err)
+	}
+	expiredResp.Body.Close()
+	if expiredResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after desktop session cleared, got %d", expiredResp.StatusCode)
+	}
+
+	reauthResp, err := client.Get(desktopTS.URL + "/api/me")
+	if err != nil {
+		t.Fatalf("GET /api/me for reauth: %v", err)
+	}
+	var reauthBody struct {
+		Authenticated bool   `json:"authenticated"`
+		DesktopMode   bool   `json:"desktopMode"`
+		CSRFToken     string `json:"csrfToken"`
+	}
+	if err := json.NewDecoder(reauthResp.Body).Decode(&reauthBody); err != nil {
+		t.Fatalf("decode reauth /api/me: %v", err)
+	}
+	reauthResp.Body.Close()
+	if reauthResp.StatusCode != http.StatusOK || !reauthBody.Authenticated || !reauthBody.DesktopMode || reauthBody.CSRFToken == "" {
+		t.Fatalf("unexpected reauth /api/me response: status=%d body=%+v", reauthResp.StatusCode, reauthBody)
+	}
+
+	recoveredStatus, err := client.Get(desktopTS.URL + "/api/status")
+	if err != nil {
+		t.Fatalf("GET /api/status after reauth: %v", err)
+	}
+	recoveredStatus.Body.Close()
+	if recoveredStatus.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /api/status after reauth, got %d", recoveredStatus.StatusCode)
+	}
+
+	postReq, err := http.NewRequest(http.MethodPost, desktopTS.URL+"/api/probe/latency", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	postReq.Header.Set("Content-Type", "application/json")
+	postReq.Header.Set("X-CSRF-Token", reauthBody.CSRFToken)
+	postResp, err := client.Do(postReq)
+	if err != nil {
+		t.Fatalf("POST /api/probe/latency after reauth: %v", err)
+	}
+	postResp.Body.Close()
+	if postResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 on POST after reauth, got %d", postResp.StatusCode)
+	}
+
+	// 4. Non-desktop sessions are NOT renewed and /api/me does NOT auto-issue sessions.
+	nonDesktopSrv, nonDesktopTS := startLoopbackSrv(false)
+	ndJar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatalf("cookiejar: %v", err)
+	}
+	ndClient := &http.Client{Jar: ndJar}
+
+	loginResp, err := ndClient.Post(nonDesktopTS.URL+"/api/login", "application/json", strings.NewReader(`{"token":"`+adminToken+`"}`))
+	if err != nil {
+		t.Fatalf("POST /api/login: %v", err)
+	}
+	loginResp.Body.Close()
+	if loginResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on non-desktop login, got %d", loginResp.StatusCode)
+	}
+	var ndCookie *http.Cookie
+	for _, c := range loginResp.Cookies() {
+		if c.Name == sessionCookieName {
+			ndCookie = c
+			break
+		}
+	}
+	if ndCookie == nil {
+		t.Fatalf("expected non-desktop session cookie")
+	}
+
+	fixedExpiry := time.Now().Add(time.Hour)
+	nonDesktopSrv.sessMu.Lock()
+	ndSess := nonDesktopSrv.sessions[ndCookie.Value]
+	ndSess.expiresAt = fixedExpiry
+	nonDesktopSrv.sessions[ndCookie.Value] = ndSess
+	nonDesktopSrv.sessMu.Unlock()
+
+	ndStatus, err := ndClient.Get(nonDesktopTS.URL + "/api/status")
+	if err != nil {
+		t.Fatalf("GET non-desktop /api/status: %v", err)
+	}
+	ndStatus.Body.Close()
+	if ndStatus.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on non-desktop /api/status, got %d", ndStatus.StatusCode)
+	}
+
+	nonDesktopSrv.sessMu.Lock()
+	afterSess := nonDesktopSrv.sessions[ndCookie.Value]
+	if !afterSess.expiresAt.Equal(fixedExpiry) {
+		nonDesktopSrv.sessMu.Unlock()
+		t.Fatalf("expected non-desktop session expiresAt not to slide, got %v want %v", afterSess.expiresAt, fixedExpiry)
+	}
+	// Force expiry and verify /api/me rejects instead of auto-issuing.
+	afterSess.expiresAt = time.Now().Add(-time.Minute)
+	nonDesktopSrv.sessions[ndCookie.Value] = afterSess
+	nonDesktopSrv.sessMu.Unlock()
+
+	ndMe, err := ndClient.Get(nonDesktopTS.URL + "/api/me")
+	if err != nil {
+		t.Fatalf("GET non-desktop /api/me after expiry: %v", err)
+	}
+	ndMe.Body.Close()
+	if ndMe.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on expired non-desktop /api/me, got %d", ndMe.StatusCode)
 	}
 }
