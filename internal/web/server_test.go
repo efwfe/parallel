@@ -969,3 +969,267 @@ func TestDesktopModeSessionPersistenceAndRenewal(t *testing.T) {
 		t.Fatalf("expected 401 on expired non-desktop /api/me, got %d", ndMe.StatusCode)
 	}
 }
+
+func TestFastestNodeAPI(t *testing.T) {
+	const token = "fastest-node-test-token-123"
+	ts, store := newTestServer(t, token)
+
+	doBearer := func(method, path string) *http.Response {
+		t.Helper()
+		req, err := http.NewRequest(method, ts.URL+path, nil)
+		if err != nil {
+			t.Fatalf("NewRequest %s %s: %v", method, path, err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("Do %s %s: %v", method, path, err)
+		}
+		return resp
+	}
+
+	// 1. Unauthenticated request returns 401.
+	unauthResp, err := http.Get(ts.URL + "/api/nodes/fastest")
+	if err != nil {
+		t.Fatalf("unauth GET /api/nodes/fastest: %v", err)
+	}
+	unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 unauthenticated, got %d", unauthResp.StatusCode)
+	}
+
+	// 2. Non-GET method returns 405.
+	postResp := doBearer(http.MethodPost, "/api/nodes/fastest")
+	postResp.Body.Close()
+	if postResp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for POST, got %d", postResp.StatusCode)
+	}
+
+	// 3. Empty store returns 404.
+	emptyResp := doBearer(http.MethodGet, "/api/nodes/fastest")
+	emptyResp.Body.Close()
+	if emptyResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 when no nodes exist, got %d", emptyResp.StatusCode)
+	}
+
+	// 4. Invalid query parameters return 400.
+	for _, badPath := range []string{
+		"/api/nodes/fastest?format=xml",
+		"/api/nodes/fastest?limit=0",
+		"/api/nodes/fastest?limit=25",
+		"/api/nodes/fastest?includeConfig=notabool",
+	} {
+		badResp := doBearer(http.MethodGet, badPath)
+		badResp.Body.Close()
+		if badResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %s, got %d", badPath, badResp.StatusCode)
+		}
+	}
+
+	// 5. Populate nodes & metrics and verify JSON, text, region, limit, and includeConfig.
+	now := time.Now().UTC()
+	err = store.SetSubscription(
+		config.SubscriptionInfo{URL: "https://example.com/sub"},
+		[]map[string]any{
+			{"name": "HK-Fastest", "type": "vless", "server": "hk1.example.com", "port": 443},
+			{"name": "JP-Fast", "type": "trojan", "server": "jp1.example.com", "port": 443},
+			{"name": "HK-Second", "type": "vmess", "server": "hk2.example.com", "port": 443},
+		},
+		map[string]string{
+			"HK-Fastest": "HK",
+			"JP-Fast":    "JP",
+			"HK-Second":  "HK",
+		},
+	)
+	if err != nil {
+		t.Fatalf("SetSubscription: %v", err)
+	}
+	if err := store.UpdateMetrics(func(metrics map[string]*config.NodeMetric) {
+		metrics["HK-Fastest"].LatencyMs = 35
+		metrics["HK-Fastest"].SpeedMbps = 180
+		metrics["HK-Fastest"].SpeedEWMA = 180
+		metrics["HK-Fastest"].SpeedTestedAt = now.Add(-5 * time.Minute)
+
+		metrics["JP-Fast"].LatencyMs = 55
+		metrics["JP-Fast"].SpeedMbps = 140
+		metrics["JP-Fast"].SpeedEWMA = 140
+		metrics["JP-Fast"].SpeedTestedAt = now.Add(-5 * time.Minute)
+		metrics["JP-Fast"].UnlockNetflix = true
+
+		metrics["HK-Second"].LatencyMs = 42
+		metrics["HK-Second"].SpeedMbps = 95
+		metrics["HK-Second"].SpeedEWMA = 95
+		metrics["HK-Second"].SpeedTestedAt = now.Add(-5 * time.Minute)
+		metrics["HK-Second"].UnlockDisney = true
+	}); err != nil {
+		t.Fatalf("UpdateMetrics: %v", err)
+	}
+
+	rebalanceResp := doBearer(http.MethodPost, "/api/schedule/rebalance")
+	rebalanceResp.Body.Close()
+	if rebalanceResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on rebalance, got %d", rebalanceResp.StatusCode)
+	}
+
+	jsonResp := doBearer(http.MethodGet, "/api/nodes/fastest")
+	var jsonBody struct {
+		Node struct {
+			mihomo.FastestNodeInfo
+			InVideoPool     bool           `json:"inVideoPool"`
+			InStreamingPool bool           `json:"inStreamingPool"`
+			InGeneralPool   bool           `json:"inGeneralPool"`
+			Config          map[string]any `json:"config"`
+		} `json:"node"`
+		Nodes []struct {
+			Name string `json:"name"`
+		} `json:"nodes"`
+		Proxy struct {
+			Host         string `json:"host"`
+			Port         int    `json:"port"`
+			DownloadPort int    `json:"downloadPort"`
+			AuthRequired bool   `json:"authRequired"`
+		} `json:"proxy"`
+		Maintenance struct {
+			Active          bool       `json:"active"`
+			IntervalMinutes int        `json:"intervalMinutes"`
+			Stale           bool       `json:"stale"`
+			LastSpeedTestAt *time.Time `json:"lastSpeedTestAt"`
+		} `json:"maintenance"`
+	}
+	if err := json.NewDecoder(jsonResp.Body).Decode(&jsonBody); err != nil {
+		t.Fatalf("decode fastest JSON: %v", err)
+	}
+	jsonResp.Body.Close()
+	if jsonResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", jsonResp.StatusCode)
+	}
+	if jsonBody.Node.Name != "HK-Fastest" || len(jsonBody.Nodes) != 1 || jsonBody.Node.Config != nil {
+		t.Fatalf("unexpected fastest node JSON payload: %+v", jsonBody)
+	}
+	if !jsonBody.Node.InVideoPool || !jsonBody.Node.InGeneralPool {
+		t.Fatalf("expected HK-Fastest to belong to video and general pools, got %+v", jsonBody.Node)
+	}
+	if jsonBody.Proxy.Port != 7890 || !jsonBody.Maintenance.Active || jsonBody.Maintenance.IntervalMinutes != 30 || jsonBody.Maintenance.Stale || jsonBody.Maintenance.LastSpeedTestAt == nil {
+		t.Fatalf("unexpected proxy/maintenance metadata: proxy=%+v maintenance=%+v", jsonBody.Proxy, jsonBody.Maintenance)
+	}
+
+	// Text format for curl scripts.
+	textResp := doBearer(http.MethodGet, "/api/nodes/fastest?format=text&limit=2")
+	textBytes, err := io.ReadAll(textResp.Body)
+	textResp.Body.Close()
+	if err != nil {
+		t.Fatalf("read text response: %v", err)
+	}
+	if textResp.StatusCode != http.StatusOK || !strings.HasPrefix(textResp.Header.Get("Content-Type"), "text/plain") {
+		t.Fatalf("unexpected text response status=%d ct=%q", textResp.StatusCode, textResp.Header.Get("Content-Type"))
+	}
+	if string(textBytes) != "HK-Fastest\nJP-Fast\n" {
+		t.Fatalf("unexpected text body: %q", string(textBytes))
+	}
+
+	// Region + includeConfig.
+	cfgResp := doBearer(http.MethodGet, "/api/nodes/fastest?region=jp&includeConfig=true")
+	var cfgBody struct {
+		Node struct {
+			Name   string         `json:"name"`
+			Config map[string]any `json:"config"`
+		} `json:"node"`
+	}
+	if err := json.NewDecoder(cfgResp.Body).Decode(&cfgBody); err != nil {
+		t.Fatalf("decode includeConfig JSON: %v", err)
+	}
+	cfgResp.Body.Close()
+	if cfgResp.StatusCode != http.StatusOK || cfgBody.Node.Name != "JP-Fast" || cfgBody.Node.Config["server"] != "jp1.example.com" {
+		t.Fatalf("unexpected region/includeConfig payload: %+v", cfgBody)
+	}
+
+	// Unlock filter and minSpeed filter.
+	nfResp := doBearer(http.MethodGet, "/api/nodes/fastest?unlock=netflix&format=text")
+	nfBytes, _ := io.ReadAll(nfResp.Body)
+	nfResp.Body.Close()
+	if nfResp.StatusCode != http.StatusOK || string(nfBytes) != "JP-Fast\n" {
+		t.Fatalf("expected JP-Fast for unlock=netflix, got status=%d body=%q", nfResp.StatusCode, string(nfBytes))
+	}
+
+	tooFastResp := doBearer(http.MethodGet, "/api/nodes/fastest?minSpeed=999")
+	tooFastResp.Body.Close()
+	if tooFastResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 when no node meets minSpeed=999, got %d", tooFastResp.StatusCode)
+	}
+
+	badUnlockResp := doBearer(http.MethodGet, "/api/nodes/fastest?unlock=hbo")
+	badUnlockResp.Body.Close()
+	if badUnlockResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid unlock param, got %d", badUnlockResp.StatusCode)
+	}
+}
+
+func TestUpdateSettingsDownloadPortAndSpeedOptions(t *testing.T) {
+	const token = "download-port-settings-token-123"
+	ts, _ := newTestServer(t, token)
+
+	doBearer := func(method, path, body string) *http.Response {
+		t.Helper()
+		var r io.Reader
+		if body != "" {
+			r = strings.NewReader(body)
+		}
+		req, err := http.NewRequest(method, ts.URL+path, r)
+		if err != nil {
+			t.Fatalf("NewRequest %s %s: %v", method, path, err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("Do %s %s: %v", method, path, err)
+		}
+		return resp
+	}
+
+	// 1. Reject downloadProxyPort conflicting with main proxyPort (7890).
+	conflictResp := doBearer(http.MethodPost, "/api/settings", `{"preferredRegion":"HK","videoPoolSize":4,"generalPoolSize":6,"autoRefreshHours":12,"downloadProxyPort":7890}`)
+	conflictResp.Body.Close()
+	if conflictResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for downloadProxyPort conflicting with proxyPort, got %d", conflictResp.StatusCode)
+	}
+
+	// 2. Reject invalid speedTestUrls scheme.
+	badURLResp := doBearer(http.MethodPost, "/api/settings", `{"preferredRegion":"HK","videoPoolSize":4,"generalPoolSize":6,"autoRefreshHours":12,"speedTestUrls":["ftp://example.com/file"]}`)
+	badURLResp.Body.Close()
+	if badURLResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for non-http speedTestUrls, got %d", badURLResp.StatusCode)
+	}
+
+	// 3. Persist valid downloadProxyPort, speedProbeIntervalMinutes, and speedTestUrls.
+	okResp := doBearer(http.MethodPost, "/api/settings", `{"preferredRegion":"HK","videoPoolSize":4,"generalPoolSize":6,"autoRefreshHours":12,"downloadProxyPort":7895,"speedProbeIntervalMinutes":15,"speedTestUrls":["https://speed.example.com/1m.bin"]}`)
+	okResp.Body.Close()
+	if okResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 updating speed settings, got %d", okResp.StatusCode)
+	}
+
+	stResp := doBearer(http.MethodGet, "/api/status", "")
+	defer stResp.Body.Close()
+	var st struct {
+		Settings struct {
+			DownloadProxyPort         int      `json:"downloadProxyPort"`
+			SpeedProbeIntervalMinutes int      `json:"speedProbeIntervalMinutes"`
+			SpeedTestURLs             []string `json:"speedTestUrls"`
+		} `json:"settings"`
+		SpeedMaintenance struct {
+			Active          bool `json:"active"`
+			IntervalMinutes int  `json:"intervalMinutes"`
+		} `json:"speedMaintenance"`
+	}
+	if err := json.NewDecoder(stResp.Body).Decode(&st); err != nil {
+		t.Fatalf("decode /api/status: %v", err)
+	}
+	if st.Settings.DownloadProxyPort != 7895 || st.Settings.SpeedProbeIntervalMinutes != 15 || len(st.Settings.SpeedTestURLs) != 1 || st.Settings.SpeedTestURLs[0] != "https://speed.example.com/1m.bin" {
+		t.Fatalf("unexpected speed settings in /api/status: %+v", st.Settings)
+	}
+	if !st.SpeedMaintenance.Active || st.SpeedMaintenance.IntervalMinutes != 15 {
+		t.Fatalf("unexpected speedMaintenance in /api/status: %+v", st.SpeedMaintenance)
+	}
+}

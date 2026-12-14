@@ -3,6 +3,7 @@ package mihomo
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -698,5 +699,158 @@ func TestGenerateConfigCustomLocalSubnets(t *testing.T) {
 		if idx < 0 || idx >= lanIdx {
 			t.Errorf("expected custom local subnet rule %q before GEOIP,LAN (idx=%d, lanIdx=%d)", want, idx, lanIdx)
 		}
+	}
+}
+
+func TestRankFastestDownloadNodes(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	state := config.AppState{
+		Settings: config.DefaultSettings(),
+		RawProxies: []map[string]any{
+			{"name": "HK-Fast", "type": "vless", "server": "hk1.example.com", "port": 443},
+			{"name": "HK-StaleUltra", "type": "vless", "server": "hk2.example.com", "port": 443},
+			{"name": "JP-Mid", "type": "trojan", "server": "jp1.example.com", "port": 443},
+			{"name": "SG-UntestedFastLat", "type": "vmess", "server": "sg1.example.com", "port": 443},
+			{"name": "US-SpeedFailed", "type": "vmess", "server": "us1.example.com", "port": 443},
+			{"name": "HK-Unreliable", "type": "vless", "server": "hk3.example.com", "port": 443},
+			{"name": "HK-CircuitBroken", "type": "vless", "server": "hk4.example.com", "port": 443},
+			{"name": "HK-Disabled", "type": "vless", "server": "hk5.example.com", "port": 443},
+		},
+		Metrics: map[string]*config.NodeMetric{
+			"HK-Fast": {
+				Name: "HK-Fast", Type: "vless", Region: "HK",
+				LatencyMs: 40, SpeedMbps: 120, SpeedEWMA: 120, SpeedTestedAt: now.Add(-10 * time.Minute),
+			},
+			// 200 Mbps tested 24h ago -> decayed to 50 Mbps, loses to fresh 120 Mbps HK-Fast.
+			"HK-StaleUltra": {
+				Name: "HK-StaleUltra", Type: "vless", Region: "HK",
+				LatencyMs: 30, SpeedMbps: 200, SpeedEWMA: 200, SpeedTestedAt: now.Add(-24 * time.Hour),
+			},
+			"JP-Mid": {
+				Name: "JP-Mid", Type: "trojan", Region: "JP",
+				LatencyMs: 60, SpeedMbps: 80, SpeedEWMA: 80, SpeedTestedAt: now.Add(-5 * time.Minute),
+			},
+			"SG-UntestedFastLat": {
+				Name: "SG-UntestedFastLat", Type: "vmess", Region: "SG",
+				LatencyMs: 15,
+			},
+			"US-SpeedFailed": {
+				Name: "US-SpeedFailed", Type: "vmess", Region: "US",
+				LatencyMs: 50, SpeedTestFailed: true,
+			},
+			"HK-Unreliable": {
+				Name: "HK-Unreliable", Type: "vless", Region: "HK",
+				LatencyMs: 25, SpeedMbps: 300, SpeedEWMA: 300, SpeedTestedAt: now.Add(-2 * time.Minute),
+				RealConnSuccess: 1, RealConnFails: 5,
+			},
+			"HK-CircuitBroken": {
+				Name: "HK-CircuitBroken", Type: "vless", Region: "HK",
+				LatencyMs: -1, ConsecutiveFails: 3, SpeedMbps: 500,
+			},
+			"HK-Disabled": {
+				Name: "HK-Disabled", Type: "vless", Region: "HK",
+				LatencyMs: 10, SpeedMbps: 500, Disabled: true,
+			},
+		},
+	}
+
+	ranked := RankFastestDownloadNodes(state, "", now)
+	wantOrder := []string{
+		"HK-Fast",
+		"JP-Mid",
+		"HK-StaleUltra",
+		"SG-UntestedFastLat",
+		"US-SpeedFailed",
+		"HK-Unreliable",
+	}
+	if len(ranked) != len(wantOrder) {
+		t.Fatalf("expected %d ranked nodes (excluding disabled & circuit-broken), got %d: %+v", len(wantOrder), len(ranked), ranked)
+	}
+	for i, wantName := range wantOrder {
+		if ranked[i].Name != wantName {
+			t.Fatalf("ranked[%d].Name = %q, want %q (full order: %+v)", i, ranked[i].Name, wantName, ranked)
+		}
+	}
+
+	// Region filter should restrict to JP only.
+	jpRanked := RankFastestDownloadNodes(state, "jp", now)
+	if len(jpRanked) != 1 || jpRanked[0].Name != "JP-Mid" {
+		t.Fatalf("expected [JP-Mid] for region=jp, got %+v", jpRanked)
+	}
+
+	// Untested healthy nodes fall back to lowest latency first.
+	untestedState := config.AppState{
+		Settings: config.DefaultSettings(),
+		RawProxies: []map[string]any{
+			{"name": "Slow-Lat", "type": "vless", "server": "s1.example.com", "port": 443},
+			{"name": "Fast-Lat", "type": "vless", "server": "s2.example.com", "port": 443},
+		},
+		Metrics: map[string]*config.NodeMetric{
+			"Slow-Lat": {Name: "Slow-Lat", Region: "HK", LatencyMs: 120},
+			"Fast-Lat": {Name: "Fast-Lat", Region: "JP", LatencyMs: 25},
+		},
+	}
+	untestedRanked := RankFastestDownloadNodes(untestedState, "", now)
+	if len(untestedRanked) != 2 || untestedRanked[0].Name != "Fast-Lat" {
+		t.Fatalf("expected Fast-Lat first when speeds are untested, got %+v", untestedRanked)
+	}
+}
+
+func TestGenerateConfigFastestDownloadListener(t *testing.T) {
+	settings := config.DefaultSettings()
+	settings.DownloadProxyPort = 7895
+	state := config.AppState{
+		Settings: settings,
+		RawProxies: []map[string]any{
+			{"name": "HK-Fast", "type": "vless", "server": "hk1.example.com", "port": 443},
+			{"name": "JP-Mid", "type": "vless", "server": "jp1.example.com", "port": 443},
+		},
+		Metrics: map[string]*config.NodeMetric{
+			"HK-Fast": {Name: "HK-Fast", Region: "HK", LatencyMs: 40, SpeedMbps: 180, SpeedEWMA: 180},
+			"JP-Mid":  {Name: "JP-Mid", Region: "JP", LatencyMs: 50, SpeedMbps: 90, SpeedEWMA: 90},
+		},
+	}
+
+	out, pool, err := GenerateConfigFull(state, PoolSnapshot{}, 7890, 0, "127.0.0.1:9091", "sec", 17891)
+	if err != nil {
+		t.Fatalf("GenerateConfigFull failed: %v", err)
+	}
+	if pool.FastestDownload != "HK-Fast" {
+		t.Fatalf("expected FastestDownload=HK-Fast, got %q", pool.FastestDownload)
+	}
+
+	var parsed struct {
+		Listeners   []map[string]any `yaml:"listeners"`
+		ProxyGroups []map[string]any `yaml:"proxy-groups"`
+	}
+	if err := yaml.Unmarshal(out, &parsed); err != nil {
+		t.Fatalf("yaml.Unmarshal failed: %v", err)
+	}
+
+	foundListener := false
+	for _, ln := range parsed.Listeners {
+		if ln["name"] == "fastest-download-in" {
+			foundListener = true
+			if ln["port"] != 7895 || ln["type"] != "mixed" || ln["proxy"] != GroupFastestDownload || ln["listen"] != "0.0.0.0" {
+				t.Fatalf("unexpected fastest-download listener: %+v", ln)
+			}
+		}
+	}
+	if !foundListener {
+		t.Fatalf("missing fastest-download-in listener in %+v", parsed.Listeners)
+	}
+
+	foundGroup := false
+	for _, g := range parsed.ProxyGroups {
+		if g["name"] == GroupFastestDownload {
+			foundGroup = true
+			proxies, _ := g["proxies"].([]any)
+			if len(proxies) != 1 || proxies[0] != "HK-Fast" {
+				t.Fatalf("unexpected %s proxies: %+v", GroupFastestDownload, g["proxies"])
+			}
+		}
+	}
+	if !foundGroup {
+		t.Fatalf("missing %s proxy group", GroupFastestDownload)
 	}
 }

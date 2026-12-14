@@ -138,6 +138,18 @@
             </div>
           </section>
 
+          <section id="fastest-bar" class="card proxy-bar">
+            <div class="proxy-bar-info">
+              <span class="proxy-bar-label">最快下载节点</span>
+              <code id="fastest-node-code" class="mono">等待测速...</code>
+              <span id="fastest-maint-badge" class="status-inline"></span>
+            </div>
+            <div class="proxy-bar-actions">
+              <button id="copy-fastest-curl-btn" type="button" class="btn btn-secondary btn-sm">复制 curl 命令</button>
+              <button id="copy-download-proxy-btn" type="button" class="btn btn-ghost btn-sm hidden">复制下载代理</button>
+            </div>
+          </section>
+
           <section class="kpi-grid">
             <article class="card kpi-card">
               <div class="kpi-head">
@@ -465,12 +477,24 @@
                 <input id="proxy-port" type="number" class="mono num" min="1" max="65535" value="7890">
               </div>
               <div class="field">
+                <label for="download-proxy-port">专用最快下载端口 (0 关闭)</label>
+                <input id="download-proxy-port" type="number" class="mono num" min="0" max="65535" value="0">
+              </div>
+              <div class="field">
+                <label for="speed-probe-interval">主动测速维护间隔 (分钟，0 关闭)</label>
+                <input id="speed-probe-interval" type="number" class="mono num" min="0" max="1440" value="30">
+              </div>
+              <div class="field">
                 <label for="proxy-user">代理账号（可选，留空免密）</label>
                 <input id="proxy-user" type="text" autocomplete="off" placeholder="留空表示局域网免密">
               </div>
               <div class="field">
                 <label for="proxy-pass">代理密码（可选）</label>
                 <input id="proxy-pass" type="password" autocomplete="new-password" placeholder="设置或修改代理密码">
+              </div>
+              <div class="field field-full">
+                <label for="speed-test-urls">自定义测速 URL（可选，逗号分隔，按顺序故障转移；留空使用内置多源）</label>
+                <input id="speed-test-urls" type="text" class="mono" autocomplete="off" placeholder="https://speed.cloudflare.com/__down?bytes=2000000, https://proof.ovh.net/files/1Mb.dat">
               </div>
               <div class="field field-full">
                 <label for="local-subnets">本地直连网段 (CIDR / IP，逗号分隔，全局模式下同样直连绕过)</label>

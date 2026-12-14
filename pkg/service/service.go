@@ -85,6 +85,9 @@ func Start(parentCtx context.Context, opts Options) (*Service, error) {
 	ctx, cancel := context.WithCancel(parentCtx)
 
 	prober := probe.NewProber(store, mgr, env.ProxyPort, defaultControllerAddr, controllerSecret, defaultProbePort, logger)
+	prober.SetSpeedProbeInterval(time.Duration(env.SpeedProbeIntervalMinutes) * time.Minute)
+	prober.SetDefaultDownloadPort(env.DownloadProxyPort)
+	prober.SetDefaultSpeedTestURLs(env.SpeedTestURLs)
 	if err := prober.ApplyConfig(ctx); err != nil {
 		cancel()
 		return nil, fmt.Errorf("write initial mihomo config: %w", err)
@@ -256,14 +259,15 @@ func buildEnvConfig(opts Options, logger *slog.Logger) (config.EnvConfig, error)
 	)
 
 	return config.EnvConfig{
-		DataDir:     dataDir,
-		ProxyPort:   proxyPort,
-		WebPort:     webPort,
-		BindAddr:    bindAddr,
-		MihomoBin:   mihomoBin,
-		GeoDir:      geoDir,
-		AdminToken:  token,
-		DesktopMode: true,
+		DataDir:                   dataDir,
+		ProxyPort:                 proxyPort,
+		WebPort:                   webPort,
+		BindAddr:                  bindAddr,
+		MihomoBin:                 mihomoBin,
+		GeoDir:                    geoDir,
+		AdminToken:                token,
+		DesktopMode:               true,
+		SpeedProbeIntervalMinutes: 30,
 	}, nil
 }
 

@@ -61,6 +61,9 @@ func main() {
 	defer stop()
 
 	prober := probe.NewProber(store, mgr, env.ProxyPort, controllerAddr, controllerSecret, probePort, logger)
+	prober.SetSpeedProbeInterval(time.Duration(env.SpeedProbeIntervalMinutes) * time.Minute)
+	prober.SetDefaultDownloadPort(env.DownloadProxyPort)
+	prober.SetDefaultSpeedTestURLs(env.SpeedTestURLs)
 	if err := prober.ApplyConfig(ctx); err != nil {
 		logger.Error("failed to write initial mihomo config", "err", err)
 		os.Exit(1)

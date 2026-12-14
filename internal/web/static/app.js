@@ -11,6 +11,7 @@
   let subUrlLoaded = false;
   let activeRegionFilter = "ALL";
   let currentProxyAddress = "";
+  let currentDownloadProxyAddress = "";
   let allConnections = [];
   let customRules = [];
   let connFilterMode = "all";
@@ -55,6 +56,10 @@
   const proxyUrlCode = document.getElementById("proxy-url-code");
   const copyUrlBtn = document.getElementById("copy-url-btn");
   const copyShellBtn = document.getElementById("copy-shell-btn");
+  const fastestNodeCodeEl = document.getElementById("fastest-node-code");
+  const fastestMaintBadgeEl = document.getElementById("fastest-maint-badge");
+  const copyFastestCurlBtn = document.getElementById("copy-fastest-curl-btn");
+  const copyDownloadProxyBtn = document.getElementById("copy-download-proxy-btn");
 
   const dlRateEl = document.getElementById("dl-rate");
   const ulRateEl = document.getElementById("ul-rate");
@@ -116,6 +121,9 @@
   const autoRefreshHoursInput = document.getElementById("auto-refresh-hours");
   const proxyHostInput = document.getElementById("proxy-host");
   const proxyPortInput = document.getElementById("proxy-port");
+  const downloadProxyPortInput = document.getElementById("download-proxy-port");
+  const speedProbeIntervalInput = document.getElementById("speed-probe-interval");
+  const speedTestUrlsInput = document.getElementById("speed-test-urls");
   const proxyUserInput = document.getElementById("proxy-user");
   const proxyPassInput = document.getElementById("proxy-pass");
   const localSubnetsInput = document.getElementById("local-subnets");
@@ -469,6 +477,47 @@
     proxyEndpointEl.textContent = currentProxyAddress;
     proxyUrlCode.textContent = "http://" + currentProxyAddress;
 
+    if (fastestNodeCodeEl) {
+      const fn = st.fastestNode;
+      if (fn && fn.name) {
+        const parts = [fn.name];
+        if (fn.effectiveSpeedMbps > 0) {
+          parts.push(fn.effectiveSpeedMbps.toFixed(1) + " Mbps");
+        } else {
+          parts.push("待测速");
+        }
+        if (fn.latencyMs > 0) {
+          parts.push(fn.latencyMs + "ms");
+        }
+        fastestNodeCodeEl.textContent = parts.join(" · ");
+      } else {
+        fastestNodeCodeEl.textContent = "暂无可用节点";
+      }
+    }
+    if (fastestMaintBadgeEl) {
+      const sm = st.speedMaintenance || {};
+      if (sm.speedTesting) {
+        fastestMaintBadgeEl.replaceChildren(makeStatusChip("测速维护中...", "dot-warn", false));
+      } else if (sm.active) {
+        const dotCls = sm.stale ? "dot-warn" : "dot-ok";
+        const label = "主动维护 · 每" + sm.intervalMinutes + "分" + (sm.stale ? " (待刷新)" : "");
+        fastestMaintBadgeEl.replaceChildren(makeStatusChip(label, dotCls, false));
+      } else {
+        fastestMaintBadgeEl.replaceChildren(makeStatusChip("定期测速已关闭", "dot-idle", false));
+      }
+    }
+    if (copyDownloadProxyBtn) {
+      const dlPort = st.settings && st.settings.downloadProxyPort ? Number(st.settings.downloadProxyPort) : 0;
+      if (dlPort > 0) {
+        currentDownloadProxyAddress = formatProxyAddress(st.proxyHost, dlPort);
+        copyDownloadProxyBtn.classList.remove("hidden");
+        copyDownloadProxyBtn.textContent = "复制下载代理 :" + dlPort;
+      } else {
+        currentDownloadProxyAddress = "";
+        copyDownloadProxyBtn.classList.add("hidden");
+      }
+    }
+
     const dlText = formatBytes(st.traffic.downloadRateBps) + "/s";
     const ulText = formatBytes(st.traffic.uploadRateBps) + "/s";
     dlRateEl.textContent = dlText;
@@ -564,6 +613,15 @@
         autoRefreshHoursInput.value = String(st.settings.autoRefreshHours ?? 12);
         proxyHostInput.value = st.settings.proxyHost || st.proxyHost || "*";
         proxyPortInput.value = String(st.settings.proxyPort || st.proxyPort || 7890);
+        if (downloadProxyPortInput) {
+          downloadProxyPortInput.value = String(st.settings.downloadProxyPort ?? 0);
+        }
+        if (speedProbeIntervalInput) {
+          speedProbeIntervalInput.value = String(st.settings.speedProbeIntervalMinutes ?? 30);
+        }
+        if (speedTestUrlsInput) {
+          speedTestUrlsInput.value = Array.isArray(st.settings.speedTestUrls) ? st.settings.speedTestUrls.join(", ") : "";
+        }
         proxyUserInput.value = st.settings.proxyUser || "";
         proxyPassInput.value = "";
         proxyPassInput.placeholder = st.settings.proxyPassSet ? "已设置密码（留空保持不变）" : "设置或修改代理密码";
@@ -757,6 +815,15 @@
       nameWrap.className = "node-name-cell";
       const titleSpan = document.createElement("span");
       titleSpan.textContent = n.name;
+      if (n.isFastestDownload) {
+        const titleRow = document.createElement("div");
+        titleRow.className = "metric-pair";
+        titleRow.appendChild(titleSpan);
+        titleRow.appendChild(makeSubtleTag("最快下载", false));
+        nameWrap.appendChild(titleRow);
+      } else {
+        nameWrap.appendChild(titleSpan);
+      }
       const subSpan = document.createElement("span");
       subSpan.className = "node-sub mono";
       subSpan.textContent = (n.type || "unknown") + (n.server ? " · " + n.server : "");
@@ -954,6 +1021,21 @@
     copyText(cmd, "终端环境变量");
   });
 
+  if (copyFastestCurlBtn) {
+    copyFastestCurlBtn.addEventListener("click", function () {
+      const cmd = 'curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" "' + window.location.origin + '/api/nodes/fastest"';
+      copyText(cmd, "最快节点 curl 命令");
+    });
+  }
+
+  if (copyDownloadProxyBtn) {
+    copyDownloadProxyBtn.addEventListener("click", function () {
+      if (currentDownloadProxyAddress) {
+        copyText("http://" + currentDownloadProxyAddress, "最快下载代理");
+      }
+    });
+  }
+
   if (copySubUrlBtn) {
     copySubUrlBtn.addEventListener("click", function () {
       copyText(subUrlInput.value.trim(), "订阅链接");
@@ -1045,6 +1127,10 @@
     const parsedSubnets = rawSubnets.split(/[\s,，]+/).map(function (s) {
       return s.trim();
     }).filter(Boolean);
+    const rawSpeedUrls = speedTestUrlsInput ? speedTestUrlsInput.value : "";
+    const parsedSpeedUrls = rawSpeedUrls.split(/[\s,，]+/).map(function (s) {
+      return s.trim();
+    }).filter(Boolean);
     try {
       await api("/api/settings", {
         method: "POST",
@@ -1057,6 +1143,9 @@
           autoRefreshHours: Number(autoRefreshHoursInput.value),
           proxyHost: proxyHostInput.value.trim(),
           proxyPort: Number(proxyPortInput.value),
+          downloadProxyPort: downloadProxyPortInput ? Number(downloadProxyPortInput.value || 0) : 0,
+          speedProbeIntervalMinutes: speedProbeIntervalInput ? Number(speedProbeIntervalInput.value || 0) : 30,
+          speedTestUrls: parsedSpeedUrls,
           proxyUser: proxyUserInput.value.trim(),
           proxyPass: proxyPassInput.value
         })

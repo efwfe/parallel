@@ -49,6 +49,7 @@ docker compose up -d --build
 
 除 Web 面板的 Cookie 会话外，所有 `/api/*` 管理与调度接口均支持通过 `Authorization: Bearer <ADMIN_TOKEN>` 直接调用（无需 Cookie 或 `X-CSRF-Token`）：
 
+- `GET /api/nodes/fastest`：获取当前主动维护的最快下载节点（支持 `format=json|text`、`region=HK|JP|TW|SG|US|ALL`、`limit=1..20`、`minSpeed=<Mbps>`、`unlock=netflix|disney|any|all`、`includeConfig=true`）；后台测速数据会自动同步并复用于视频/流媒体/日常代理池
 - `GET /api/schedule`：查看当前各并行池节点、`overrides` 固定配置、调度模式（`auto` / `pinned`）与探测状态
 - `POST /api/schedule/pools`：固定指定池的节点列表（传 `[]` 可清除该池固定配置并恢复自动调度）
 - `POST /api/schedule/reset`：恢复自动调度（默认重置全部，也可传 `{"pool":"video|streaming|general|all"}`）
@@ -57,6 +58,17 @@ docker compose up -d --build
 示例：
 
 ```bash
+# 获取当前最快的下载节点（JSON，包含速度、延迟、所属代理池与主动维护状态）
+curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:9090/api/nodes/fastest
+
+# 仅获取节点名称（纯文本，适合脚本调用）；可按地区筛选、指定数量或附带原始节点配置
+curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" "http://127.0.0.1:9090/api/nodes/fastest?format=text"
+# 按地区、最低带宽或解锁条件筛选最快节点，或附带原始配置
+curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" "http://127.0.0.1:9090/api/nodes/fastest?region=HK&minSpeed=50&unlock=netflix&limit=3&includeConfig=true"
+
+# 若配置了 DOWNLOAD_PROXY_PORT（如 7895），外部下载工具可直接走最快下载专用端口
+curl -fsSL -x http://127.0.0.1:7895 https://example.com/large-file.iso -o large-file.iso
+
 # 查看当前调度状态
 curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:9090/api/schedule
 
@@ -83,6 +95,9 @@ curl -fsS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
 | `GEO_DIR` | `/usr/share/mihomo` | GeoIP / GeoSite 数据目录 |
 | `ADMIN_TOKEN` | 自动生成 | 管理员登录令牌（至少 8 位） |
 | `COOKIE_SECURE` | `false` | 置于 HTTPS 反向代理后方时设为 `true` |
+| `SPEED_PROBE_INTERVAL_MINUTES` | `30` | 后台主动下载测速维护间隔（分钟，设为 `0` 禁用定期主动测速，支持在 Web 设置动态修改） |
+| `DOWNLOAD_PROXY_PORT` | `0` | 可选专用最快下载混合代理端口（`0` 关闭，支持在 Web 设置动态修改） |
+| `SPEED_TEST_URLS` | 内置多源 | 可选自定义测速 URL（逗号分隔，按顺序故障转移，支持在 Web 设置动态修改） |
 
 ## 本地开发与构建
 

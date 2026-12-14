@@ -11,10 +11,12 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -181,6 +183,7 @@ func NewServer(
 	mux.HandleFunc("/api/me", s.handleMeRoute)
 	mux.HandleFunc("/api/status", s.requireAuth(false, s.handleStatus))
 	mux.HandleFunc("/api/nodes", s.requireAuth(false, s.handleNodes))
+	mux.HandleFunc("/api/nodes/fastest", s.requireAuth(false, s.handleFastestNode))
 	mux.HandleFunc("/api/nodes/toggle", s.requireAuth(true, s.handleToggleNode))
 	mux.HandleFunc("/api/subscription/import", s.requireAuth(true, s.handleImportSub))
 	mux.HandleFunc("/api/subscription/refresh", s.requireAuth(true, s.handleRefreshSub))
@@ -542,15 +545,26 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, _ sessionE
 		routingMode = "rule"
 	}
 
+	speedURLs := state.Settings.SpeedTestURLs
+	if speedURLs == nil {
+		speedURLs = []string{}
+	}
+	var fastestNode any
+	if ranked := mihomo.RankFastestDownloadNodes(state, "", time.Now().UTC()); len(ranked) > 0 {
+		fastestNode = ranked[0]
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
-		"mihomoRunning":  s.mgr.IsRunning(),
-		"routingMode":    routingMode,
-		"proxyHost":      effectiveHost,
-		"proxyPort":      effectivePort,
-		"latencyTesting": s.prober.IsLatencyTesting(),
-		"speedTesting":   s.prober.IsSpeedTesting(),
-		"nodeCount":      len(state.RawProxies),
-		"healthyCount":   healthyCount,
+		"mihomoRunning":    s.mgr.IsRunning(),
+		"routingMode":      routingMode,
+		"proxyHost":        effectiveHost,
+		"proxyPort":        effectivePort,
+		"latencyTesting":   s.prober.IsLatencyTesting(),
+		"speedTesting":     s.prober.IsSpeedTesting(),
+		"nodeCount":        len(state.RawProxies),
+		"healthyCount":     healthyCount,
+		"fastestNode":      fastestNode,
+		"speedMaintenance": s.speedMaintenancePayload(),
 		"subscription": map[string]any{
 			"hasUrl":    state.Subscription.URL != "",
 			"url":       state.Subscription.URL,
@@ -562,16 +576,19 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, _ sessionE
 			"updatedAt": state.Subscription.UpdatedAt,
 		},
 		"settings": map[string]any{
-			"routingMode":      routingMode,
-			"localSubnets":     state.Settings.LocalSubnets,
-			"preferredRegion":  state.Settings.PreferredRegion,
-			"videoPoolSize":    state.Settings.VideoPoolSize,
-			"generalPoolSize":  state.Settings.GeneralPoolSize,
-			"proxyHost":        effectiveHost,
-			"proxyPort":        effectivePort,
-			"proxyUser":        state.Settings.ProxyUser,
-			"proxyPassSet":     state.Settings.ProxyPass != "",
-			"autoRefreshHours": state.Settings.AutoRefreshHours,
+			"routingMode":               routingMode,
+			"localSubnets":              state.Settings.LocalSubnets,
+			"preferredRegion":           state.Settings.PreferredRegion,
+			"videoPoolSize":             state.Settings.VideoPoolSize,
+			"generalPoolSize":           state.Settings.GeneralPoolSize,
+			"proxyHost":                 effectiveHost,
+			"proxyPort":                 effectivePort,
+			"downloadProxyPort":         s.prober.EffectiveDownloadPort(),
+			"proxyUser":                 state.Settings.ProxyUser,
+			"proxyPassSet":              state.Settings.ProxyPass != "",
+			"autoRefreshHours":          state.Settings.AutoRefreshHours,
+			"speedProbeIntervalMinutes": int(s.prober.EffectiveSpeedProbeInterval() / time.Minute),
+			"speedTestUrls":             speedURLs,
 		},
 		"pools":         pool,
 		"poolOverrides": state.PoolOverrides,
@@ -597,12 +614,17 @@ func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request, _ sessionEn
 	inVideo := toSet(pool.VideoPool)
 	inStreaming := toSet(pool.StreamingPool)
 	inGeneral := toSet(pool.GeneralPool)
+	fastestName := ""
+	if ranked := mihomo.RankFastestDownloadNodes(state, "", time.Now().UTC()); len(ranked) > 0 {
+		fastestName = ranked[0].Name
+	}
 
 	type nodeView struct {
 		*config.NodeMetric
-		InVideoPool     bool `json:"inVideoPool"`
-		InStreamingPool bool `json:"inStreamingPool"`
-		InGeneralPool   bool `json:"inGeneralPool"`
+		InVideoPool       bool `json:"inVideoPool"`
+		InStreamingPool   bool `json:"inStreamingPool"`
+		InGeneralPool     bool `json:"inGeneralPool"`
+		IsFastestDownload bool `json:"isFastestDownload"`
 	}
 
 	list := make([]nodeView, 0, len(state.Metrics))
@@ -611,10 +633,11 @@ func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request, _ sessionEn
 			continue
 		}
 		list = append(list, nodeView{
-			NodeMetric:      m,
-			InVideoPool:     inVideo[m.Name],
-			InStreamingPool: inStreaming[m.Name],
-			InGeneralPool:   inGeneral[m.Name],
+			NodeMetric:        m,
+			InVideoPool:       inVideo[m.Name],
+			InStreamingPool:   inStreaming[m.Name],
+			InGeneralPool:     inGeneral[m.Name],
+			IsFastestDownload: fastestName != "" && m.Name == fastestName,
 		})
 	}
 
@@ -638,6 +661,180 @@ func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request, _ sessionEn
 	})
 
 	writeJSON(w, http.StatusOK, map[string]any{"nodes": list})
+}
+
+func (s *Server) handleFastestNode(w http.ResponseWriter, r *http.Request, _ sessionEntry) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+
+	q := r.URL.Query()
+	format := strings.ToLower(strings.TrimSpace(q.Get("format")))
+	if format == "" {
+		format = "json"
+	}
+	if format != "json" && format != "text" {
+		writeError(w, http.StatusBadRequest, "invalid format: must be json or text")
+		return
+	}
+
+	limit := 1
+	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+		n, err := strconv.Atoi(rawLimit)
+		if err != nil || n < 1 || n > 20 {
+			writeError(w, http.StatusBadRequest, "invalid limit: must be between 1 and 20")
+			return
+		}
+		limit = n
+	}
+
+	includeConfig := false
+	if rawCfg := strings.TrimSpace(q.Get("includeConfig")); rawCfg != "" {
+		b, err := strconv.ParseBool(rawCfg)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid includeConfig: must be a boolean")
+			return
+		}
+		includeConfig = b
+	}
+
+	minSpeed := 0.0
+	hasMinSpeed := false
+	if rawMin := strings.TrimSpace(q.Get("minSpeed")); rawMin != "" {
+		v, err := strconv.ParseFloat(rawMin, 64)
+		if err != nil || v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+			writeError(w, http.StatusBadRequest, "invalid minSpeed: must be a non-negative number")
+			return
+		}
+		minSpeed = v
+		hasMinSpeed = true
+	}
+
+	unlockFilter := strings.ToLower(strings.TrimSpace(q.Get("unlock")))
+	switch unlockFilter {
+	case "", "netflix", "disney", "any", "all":
+	default:
+		writeError(w, http.StatusBadRequest, "invalid unlock: must be netflix, disney, any, or all")
+		return
+	}
+
+	region := q.Get("region")
+	state := s.store.Snapshot()
+	pool := s.prober.PoolSnapshot()
+	ranked := mihomo.RankFastestDownloadNodes(state, region, time.Now().UTC())
+	if hasMinSpeed || unlockFilter != "" {
+		filtered := make([]mihomo.FastestNodeInfo, 0, len(ranked))
+		for _, n := range ranked {
+			if hasMinSpeed && n.EffectiveSpeedMbps < minSpeed {
+				continue
+			}
+			switch unlockFilter {
+			case "netflix":
+				if !n.UnlockNetflix {
+					continue
+				}
+			case "disney":
+				if !n.UnlockDisney {
+					continue
+				}
+			case "any":
+				if !n.UnlockNetflix && !n.UnlockDisney {
+					continue
+				}
+			case "all":
+				if !n.UnlockNetflix || !n.UnlockDisney {
+					continue
+				}
+			}
+			filtered = append(filtered, n)
+		}
+		ranked = filtered
+	}
+	if len(ranked) == 0 {
+		writeError(w, http.StatusNotFound, "no available download node")
+		return
+	}
+	if limit < len(ranked) {
+		ranked = ranked[:limit]
+	}
+
+	if format == "text" {
+		lines := make([]string, len(ranked))
+		for i, n := range ranked {
+			lines[i] = n.Name
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, strings.Join(lines, "\n")+"\n")
+		return
+	}
+
+	var rawByName map[string]map[string]any
+	if includeConfig {
+		rawByName = make(map[string]map[string]any, len(state.RawProxies))
+		for _, raw := range state.RawProxies {
+			if name, _ := raw["name"].(string); name != "" {
+				rawByName[name] = raw
+			}
+		}
+	}
+
+	inVideo := toSet(pool.VideoPool)
+	inStreaming := toSet(pool.StreamingPool)
+	inGeneral := toSet(pool.GeneralPool)
+
+	type fastestNodeView struct {
+		mihomo.FastestNodeInfo
+		InVideoPool     bool           `json:"inVideoPool"`
+		InStreamingPool bool           `json:"inStreamingPool"`
+		InGeneralPool   bool           `json:"inGeneralPool"`
+		Config          map[string]any `json:"config,omitempty"`
+	}
+
+	views := make([]fastestNodeView, 0, len(ranked))
+	for _, n := range ranked {
+		view := fastestNodeView{
+			FastestNodeInfo: n,
+			InVideoPool:     inVideo[n.Name],
+			InStreamingPool: inStreaming[n.Name],
+			InGeneralPool:   inGeneral[n.Name],
+		}
+		if includeConfig {
+			view.Config = rawByName[n.Name]
+		}
+		views = append(views, view)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"node":  views[0],
+		"nodes": views,
+		"proxy": map[string]any{
+			"host":         state.Settings.EffectiveProxyHost(),
+			"port":         state.Settings.EffectiveProxyPort(s.proxyPort),
+			"downloadPort": s.prober.EffectiveDownloadPort(),
+			"authRequired": state.Settings.ProxyUser != "" && state.Settings.ProxyPass != "",
+		},
+		"maintenance": s.speedMaintenancePayload(),
+	})
+}
+
+func (s *Server) speedMaintenancePayload() map[string]any {
+	interval := s.prober.EffectiveSpeedProbeInterval()
+	intervalMin := int(interval / time.Minute)
+	lastSpeedAt := s.prober.LastSpeedProbeAt()
+	stale := lastSpeedAt.IsZero() || (interval > 0 && time.Since(lastSpeedAt) > interval)
+	maintenance := map[string]any{
+		"active":          intervalMin > 0,
+		"intervalMinutes": intervalMin,
+		"speedTesting":    s.prober.IsSpeedTesting(),
+		"latencyTesting":  s.prober.IsLatencyTesting(),
+		"stale":           stale,
+	}
+	if !lastSpeedAt.IsZero() {
+		maintenance["lastSpeedTestAt"] = lastSpeedAt
+	}
+	return maintenance
 }
 
 func (s *Server) handleToggleNode(w http.ResponseWriter, r *http.Request, _ sessionEntry) {
@@ -722,6 +919,7 @@ func (s *Server) handleImportSub(w http.ResponseWriter, r *http.Request, _ sessi
 		if err := s.prober.RunLatencyTest(s.bgCtx); err != nil {
 			s.logger.Warn("post-import latency probe failed", "err", err)
 		}
+		s.prober.TriggerInitialSpeedProbe(s.bgCtx)
 	}()
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -757,6 +955,7 @@ func (s *Server) handleRefreshSub(w http.ResponseWriter, r *http.Request, _ sess
 		if err := s.prober.RunLatencyTest(s.bgCtx); err != nil {
 			s.logger.Warn("post-refresh latency probe failed", "err", err)
 		}
+		s.prober.TriggerInitialSpeedProbe(s.bgCtx)
 	}()
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -828,11 +1027,22 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request, _ 
 	if req.LocalSubnets == nil {
 		req.LocalSubnets = current.LocalSubnets
 	}
+	if req.SpeedProbeIntervalMinutes == nil {
+		req.SpeedProbeIntervalMinutes = current.SpeedProbeIntervalMinutes
+	}
+	if req.SpeedTestURLs == nil {
+		req.SpeedTestURLs = current.SpeedTestURLs
+	}
 	if strings.TrimSpace(req.ProxyUser) != "" && strings.TrimSpace(req.ProxyPass) == "" && current.ProxyPass != "" {
 		req.ProxyPass = current.ProxyPass
 	}
 	if req.ProxyPort > 0 && (req.ProxyPort == s.webPort || req.ProxyPort == 9091 || (req.ProxyPort >= 17891 && req.ProxyPort < 17891+mihomo.ProbeWorkerCount)) {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("proxyPort %d conflicts with reserved service port", req.ProxyPort))
+		return
+	}
+	effectiveProxyPort := req.EffectiveProxyPort(s.proxyPort)
+	if req.DownloadProxyPort > 0 && (req.DownloadProxyPort == effectiveProxyPort || req.DownloadProxyPort == s.webPort || req.DownloadProxyPort == 9091 || (req.DownloadProxyPort >= 17891 && req.DownloadProxyPort < 17891+mihomo.ProbeWorkerCount)) {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("downloadProxyPort %d conflicts with another service port", req.DownloadProxyPort))
 		return
 	}
 

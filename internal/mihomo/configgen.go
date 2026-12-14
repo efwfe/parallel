@@ -13,10 +13,11 @@ import (
 )
 
 const (
-	GroupVideo     = "⚡ 视频高速并行"
-	GroupStreaming = "🎬 流媒体解锁"
-	GroupGeneral   = "🌐 日常粘性并行"
-	GroupProbe     = "__PROBE__"
+	GroupVideo           = "⚡ 视频高速并行"
+	GroupStreaming       = "🎬 流媒体解锁"
+	GroupGeneral         = "🌐 日常粘性并行"
+	GroupFastestDownload = "🚀 最快下载"
+	GroupProbe           = "__PROBE__"
 
 	ProbeWorkerCount = 4
 
@@ -64,13 +65,32 @@ const (
 
 // PoolSnapshot records which proxy node names are currently assigned to each parallel pool.
 type PoolSnapshot struct {
-	VideoPool     []string `json:"videoPool"`
-	StreamingPool []string `json:"streamingPool"`
-	GeneralPool   []string `json:"generalPool"`
+	VideoPool       []string `json:"videoPool"`
+	StreamingPool   []string `json:"streamingPool"`
+	GeneralPool     []string `json:"generalPool"`
+	FastestDownload string   `json:"fastestDownload,omitempty"`
+}
+
+// FastestNodeInfo describes a candidate node ranked by active download throughput and health.
+type FastestNodeInfo struct {
+	Name               string    `json:"name"`
+	Type               string    `json:"type"`
+	Server             string    `json:"server"`
+	Region             string    `json:"region"`
+	LatencyMs          int       `json:"latencyMs"`
+	EffectiveLatencyMs float64   `json:"effectiveLatencyMs"`
+	SpeedMbps          float64   `json:"speedMbps"`
+	EffectiveSpeedMbps float64   `json:"effectiveSpeedMbps"`
+	SpeedTestedAt      time.Time `json:"speedTestedAt,omitempty"`
+	LatencyJitterMs    float64   `json:"latencyJitterMs,omitempty"`
+	UnlockNetflix      bool      `json:"unlockNetflix"`
+	UnlockDisney       bool      `json:"unlockDisney"`
+	LastChecked        time.Time `json:"lastChecked,omitempty"`
 }
 
 type rankedNode struct {
 	name             string
+	nodeType         string
 	server           string
 	region           string
 	latencyMs        int
@@ -88,6 +108,7 @@ type rankedNode struct {
 	realConnSuccess  int
 	realConnFails    int
 	realRespEWMA     float64
+	lastChecked      time.Time
 }
 
 // GenerateConfig renders a mihomo configuration YAML from the current AppState.
@@ -97,6 +118,11 @@ func GenerateConfig(state config.AppState, proxyPort int, controllerAddr string,
 
 // GenerateConfigWithPrev renders a mihomo configuration YAML using prev pools for hysteresis stability.
 func GenerateConfigWithPrev(state config.AppState, prev PoolSnapshot, proxyPort int, controllerAddr string, controllerSecret string, probePort int) ([]byte, PoolSnapshot, error) {
+	return GenerateConfigFull(state, prev, proxyPort, 0, controllerAddr, controllerSecret, probePort)
+}
+
+// GenerateConfigFull renders a mihomo configuration YAML including an optional dedicated fastest-download port.
+func GenerateConfigFull(state config.AppState, prev PoolSnapshot, proxyPort int, downloadPort int, controllerAddr string, controllerSecret string, probePort int) ([]byte, PoolSnapshot, error) {
 	var snapshot PoolSnapshot
 
 	settings := state.Settings
@@ -105,6 +131,7 @@ func GenerateConfigWithPrev(state config.AppState, prev PoolSnapshot, proxyPort 
 	}
 
 	effectivePort := settings.EffectiveProxyPort(proxyPort)
+	effectiveDownloadPort := settings.EffectiveDownloadProxyPort(downloadPort)
 	bindAddr := settings.EffectiveProxyHost()
 	allowLan := bindAddr != "127.0.0.1" && bindAddr != "::1"
 
@@ -138,12 +165,13 @@ func GenerateConfigWithPrev(state config.AppState, prev PoolSnapshot, proxyPort 
 	if len(state.RawProxies) == 0 {
 		probeListeners, probeGroups := buildProbeListenersAndGroups(probePort, []string{"DIRECT"})
 		doc["proxies"] = []any{}
-		doc["listeners"] = probeListeners
 		groups := []map[string]any{
 			{"name": GroupVideo, "type": "select", "proxies": []string{"DIRECT"}},
 			{"name": GroupStreaming, "type": "select", "proxies": []string{"DIRECT"}},
 			{"name": GroupGeneral, "type": "select", "proxies": []string{"DIRECT"}},
 		}
+		groups, allListeners := appendFastestDownloadListenerAndGroup(groups, probeListeners, effectiveDownloadPort, bindAddr, "")
+		doc["listeners"] = allListeners
 		doc["proxy-groups"] = append(groups, probeGroups...)
 		doc["rules"] = []string{"MATCH,DIRECT"}
 
@@ -151,55 +179,7 @@ func GenerateConfigWithPrev(state config.AppState, prev PoolSnapshot, proxyPort 
 		return out, snapshot, err
 	}
 
-	allNames := make([]string, 0, len(state.RawProxies))
-	candidates := make([]rankedNode, 0, len(state.RawProxies))
-	for _, raw := range state.RawProxies {
-		name, _ := raw["name"].(string)
-		if name == "" {
-			continue
-		}
-		allNames = append(allNames, name)
-		m := state.Metrics[name]
-		if m != nil && m.Disabled {
-			continue
-		}
-		server, _ := raw["server"].(string)
-		rn := rankedNode{name: name, server: server, region: "OTHER"}
-		if m != nil {
-			if rn.server == "" {
-				rn.server = m.Server
-			}
-			rn.region = m.Region
-			rn.latencyMs = m.LatencyMs
-			rn.latencyEWMA = m.LatencyEWMA
-			rn.jitterMs = m.LatencyJitterMs
-			rn.speedMbps = m.SpeedMbps
-			rn.speedEWMA = m.SpeedEWMA
-			rn.speedTestedAt = m.SpeedTestedAt
-			rn.speedTestFailed = m.SpeedTestFailed
-			rn.successCount = m.SuccessCount
-			rn.failureCount = m.FailureCount
-			rn.consecutiveFails = m.ConsecutiveFails
-			rn.unlockNetflix = m.UnlockNetflix
-			rn.unlockDisney = m.UnlockDisney
-			rn.realConnSuccess = m.RealConnSuccess
-			rn.realConnFails = m.RealConnFails
-			rn.realRespEWMA = m.RealRespEWMA
-		}
-		candidates = append(candidates, rn)
-	}
-
-	// Prefer healthy or untested nodes below the circuit-breaker threshold (< 3 consecutive fails).
-	healthyOrUntested := make([]rankedNode, 0, len(candidates))
-	for _, c := range candidates {
-		if c.latencyMs >= 0 && c.consecutiveFails < 3 {
-			healthyOrUntested = append(healthyOrUntested, c)
-		}
-	}
-	poolCandidates := healthyOrUntested
-	if len(poolCandidates) == 0 {
-		poolCandidates = candidates
-	}
+	allNames, candidates, poolCandidates := buildPoolCandidates(state)
 
 	enabledByName := make(map[string]bool, len(candidates))
 	for _, c := range candidates {
@@ -223,6 +203,9 @@ func GenerateConfigWithPrev(state config.AppState, prev PoolSnapshot, proxyPort 
 	snapshot.VideoPool = videoNodes
 	snapshot.StreamingPool = streamingNodes
 	snapshot.GeneralPool = generalNodes
+	if fastestList := RankFastestDownloadNodes(state, "", now); len(fastestList) > 0 {
+		snapshot.FastestDownload = fastestList[0].Name
+	}
 
 	videoTargets := nonEmptyOrDirect(videoNodes)
 	streamingTargets := nonEmptyOrDirect(streamingNodes)
@@ -231,7 +214,6 @@ func GenerateConfigWithPrev(state config.AppState, prev PoolSnapshot, proxyPort 
 
 	probeListeners, probeGroups := buildProbeListenersAndGroups(probePort, probeTargets)
 	doc["proxies"] = state.RawProxies
-	doc["listeners"] = probeListeners
 	groups := []map[string]any{
 		{
 			"name":     GroupVideo,
@@ -261,6 +243,8 @@ func GenerateConfigWithPrev(state config.AppState, prev PoolSnapshot, proxyPort 
 			"proxies":  generalTargets,
 		},
 	}
+	groups, allListeners := appendFastestDownloadListenerAndGroup(groups, probeListeners, effectiveDownloadPort, bindAddr, snapshot.FastestDownload)
+	doc["listeners"] = allListeners
 	doc["proxy-groups"] = append(groups, probeGroups...)
 	rules := make([]string, 0, len(settings.LocalSubnets)+len(state.CustomRules)+20)
 	for _, cidr := range settings.LocalSubnets {
@@ -315,6 +299,197 @@ func GenerateConfigWithPrev(state config.AppState, prev PoolSnapshot, proxyPort 
 
 	out, err := yaml.Marshal(doc)
 	return out, snapshot, err
+}
+
+func appendFastestDownloadListenerAndGroup(
+	groups []map[string]any,
+	listeners []map[string]any,
+	effectiveDownloadPort int,
+	bindAddr string,
+	fastestName string,
+) ([]map[string]any, []map[string]any) {
+	if effectiveDownloadPort <= 0 {
+		return groups, listeners
+	}
+	fastestTargets := []string{"DIRECT"}
+	if fastestName != "" {
+		fastestTargets = []string{fastestName}
+	}
+	dlListen := bindAddr
+	if dlListen == "*" {
+		dlListen = "0.0.0.0"
+	}
+	groups = append(groups, map[string]any{
+		"name":    GroupFastestDownload,
+		"type":    "select",
+		"proxies": fastestTargets,
+	})
+	listeners = append(listeners, map[string]any{
+		"name":   "fastest-download-in",
+		"type":   "mixed",
+		"port":   effectiveDownloadPort,
+		"listen": dlListen,
+		"proxy":  GroupFastestDownload,
+	})
+	return groups, listeners
+}
+
+func buildPoolCandidates(state config.AppState) ([]string, []rankedNode, []rankedNode) {
+	allNames := make([]string, 0, len(state.RawProxies))
+	candidates := make([]rankedNode, 0, len(state.RawProxies))
+	for _, raw := range state.RawProxies {
+		name, _ := raw["name"].(string)
+		if name == "" {
+			continue
+		}
+		allNames = append(allNames, name)
+		m := state.Metrics[name]
+		if m != nil && m.Disabled {
+			continue
+		}
+		nodeType, _ := raw["type"].(string)
+		server, _ := raw["server"].(string)
+		rn := rankedNode{name: name, nodeType: nodeType, server: server, region: "OTHER"}
+		if m != nil {
+			if rn.nodeType == "" {
+				rn.nodeType = m.Type
+			}
+			if rn.server == "" {
+				rn.server = m.Server
+			}
+			rn.region = m.Region
+			rn.latencyMs = m.LatencyMs
+			rn.latencyEWMA = m.LatencyEWMA
+			rn.jitterMs = m.LatencyJitterMs
+			rn.speedMbps = m.SpeedMbps
+			rn.speedEWMA = m.SpeedEWMA
+			rn.speedTestedAt = m.SpeedTestedAt
+			rn.speedTestFailed = m.SpeedTestFailed
+			rn.successCount = m.SuccessCount
+			rn.failureCount = m.FailureCount
+			rn.consecutiveFails = m.ConsecutiveFails
+			rn.unlockNetflix = m.UnlockNetflix
+			rn.unlockDisney = m.UnlockDisney
+			rn.realConnSuccess = m.RealConnSuccess
+			rn.realConnFails = m.RealConnFails
+			rn.realRespEWMA = m.RealRespEWMA
+			rn.lastChecked = m.LastChecked
+		}
+		candidates = append(candidates, rn)
+	}
+
+	// Prefer healthy or untested nodes below the circuit-breaker threshold (< 3 consecutive fails).
+	healthyOrUntested := make([]rankedNode, 0, len(candidates))
+	for _, c := range candidates {
+		if c.latencyMs >= 0 && c.consecutiveFails < 3 {
+			healthyOrUntested = append(healthyOrUntested, c)
+		}
+	}
+	poolCandidates := healthyOrUntested
+	if len(poolCandidates) == 0 {
+		poolCandidates = candidates
+	}
+	return allNames, candidates, poolCandidates
+}
+
+// RankFastestDownloadNodes returns enabled nodes ordered by health, reliability, and effective download throughput.
+func RankFastestDownloadNodes(state config.AppState, region string, now time.Time) []FastestNodeInfo {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	_, _, poolCandidates := buildPoolCandidates(state)
+	if len(poolCandidates) == 0 {
+		return nil
+	}
+
+	normRegion := strings.ToUpper(strings.TrimSpace(region))
+	if normRegion != "" && normRegion != "ALL" && normRegion != "AUTO" {
+		poolCandidates = filterByRegion(poolCandidates, normRegion)
+	}
+	if len(poolCandidates) == 0 {
+		return nil
+	}
+
+	ranked := make([]rankedNode, len(poolCandidates))
+	copy(ranked, poolCandidates)
+
+	effSpeeds := make(map[string]float64, len(ranked))
+	effLats := make(map[string]float64, len(ranked))
+	for _, n := range ranked {
+		effSpeeds[n.name] = effectiveSpeed(n, now)
+		effLats[n.name] = effectiveLatency(n)
+	}
+
+	isRealUnreliable := func(n rankedNode) bool {
+		realTotal := n.realConnSuccess + n.realConnFails
+		if realTotal < 3 {
+			return false
+		}
+		realSuccessRate := float64(n.realConnSuccess+1) / float64(realTotal+1)
+		return realSuccessRate < 0.60
+	}
+	speedAvailTier := func(n rankedNode, effSpeed float64) int {
+		if effSpeed > 0 {
+			return 0
+		}
+		if !n.speedTestFailed {
+			return 1
+		}
+		return 2
+	}
+
+	sort.SliceStable(ranked, func(i, j int) bool {
+		a, b := ranked[i], ranked[j]
+		aHealth, bHealth := healthTier(a.latencyMs, a.consecutiveFails), healthTier(b.latencyMs, b.consecutiveFails)
+		if aHealth != bHealth {
+			return aHealth < bHealth
+		}
+
+		aUnrel, bUnrel := isRealUnreliable(a), isRealUnreliable(b)
+		if aUnrel != bUnrel {
+			return !aUnrel
+		}
+
+		sa, sb := effSpeeds[a.name], effSpeeds[b.name]
+		aSpeedTier, bSpeedTier := speedAvailTier(a, sa), speedAvailTier(b, sb)
+		if aSpeedTier != bSpeedTier {
+			return aSpeedTier < bSpeedTier
+		}
+
+		if math.Abs(sa-sb) > 0.1 {
+			return sa > sb
+		}
+
+		la, lb := effLats[a.name], effLats[b.name]
+		if la > 0 && lb > 0 && math.Abs(la-lb) > 1e-9 {
+			return la < lb
+		}
+
+		if math.Abs(a.jitterMs-b.jitterMs) > 1e-9 {
+			return a.jitterMs < b.jitterMs
+		}
+		return a.name < b.name
+	})
+
+	out := make([]FastestNodeInfo, 0, len(ranked))
+	for _, n := range ranked {
+		out = append(out, FastestNodeInfo{
+			Name:               n.name,
+			Type:               n.nodeType,
+			Server:             n.server,
+			Region:             n.region,
+			LatencyMs:          n.latencyMs,
+			EffectiveLatencyMs: math.Round(effLats[n.name]*10) / 10,
+			SpeedMbps:          n.speedMbps,
+			EffectiveSpeedMbps: math.Round(effSpeeds[n.name]*10) / 10,
+			SpeedTestedAt:      n.speedTestedAt,
+			LatencyJitterMs:    n.jitterMs,
+			UnlockNetflix:      n.unlockNetflix,
+			UnlockDisney:       n.unlockDisney,
+			LastChecked:        n.lastChecked,
+		})
+	}
+	return out
 }
 
 func rankForScene(nodes []rankedNode, scene poolScene, prevSet map[string]bool, now time.Time) []rankedNode {
